@@ -3,9 +3,9 @@
 QGIS plugin that exports layer groups to KMZ or KML with the same point icons and category colors as the map, applies icons and balloons from a reference KMZ, and compares folder counts, names, fields, and coordinates.
 
 - **Page:** https://yuyouhui.online/tools/qgis/kmz-exporter-compare/
-- **Download:** https://yuyouhui.online/tools/qgis/downloads/kmz-exporter-compare-1.0.5.zip
+- **Download:** https://yuyouhui.online/tools/qgis/downloads/kmz-exporter-compare-1.0.7.zip
 - **QGIS:** 3.28 through 4.99 (Qt 5 and Qt 6)
-- **Version:** 1.0.5
+- **Version:** 1.0.7
 - **License:** GNU GPL v2 (`kmz_exporter_compare/LICENSE`)
 - **Languages:** English, 中文, Español, Français, العربية, Italiano, Deutsch, 日本語, 한국어. The menu shows each name in that language. The first open follows the QGIS interface language, then the choice is remembered.
 - **Data:** local project layers and files you choose. This plugin does not download data or sign in to a website.

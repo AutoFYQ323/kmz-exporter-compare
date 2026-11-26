@@ -5,7 +5,7 @@ qgisMaximumVersion=4.99
 description=Export QGIS layer groups to KMZ/KML with the same point icons and category colors as the map, reuse reference KMZ styles and icons, and compare folder counts, names, fields, and coordinates against your project.
 about=One independent main window with five jobs: group-based KMZ/KML export whose point icons and category colors match the QGIS map (single, categorized, and graduated symbols are written as they appear; export names, display fields, categories, field picker, optional KML; full project, current map view, or a drawn area, with an option to skip unchecked layers); manual or automatic style replacement from a reference KMZ; coordinate compare between an imported KML/KMZ and project layers with drag pairing, auto-match, and tolerance in the project CRS; layer compare for feature counts and Name values, layer names and fields including field order, or point/line/polygon totals with copy and report export. KMZ export, manual styling, and coordinate compare keep named schemes that load only when Load scheme is clicked. Home toolbar exports selected schemes, or every saved scheme, and can still import an older settings file. It can restore default page sizes. Layer panel shortcuts such as clear data, edit mode, and copy layer are available in the Layers Panel Tools plugin. Each plugin window is a separate taskbar window with minimize, so it can stay visible while QGIS is minimized for KMZ drag-and-drop. UI in English, 中文, Español, Français, العربية, Italiano, Deutsch, 日本語, and 한국어. Names in the language menu stay in each language. The first open follows the QGIS interface language and the choice is remembered. Local files only; QGIS 3.28 through 4.99 (Qt 5 and Qt 6).
 icon=icon.png
-version=1.0.5
+version=1.0.7
 author=youyu
 email=jd_sys_xx@163.com
 homepage=https://yuyouhui.online/tools/qgis/kmz-exporter-compare/
@@ -13,7 +13,7 @@ tracker=https://github.com/AutoFYQ323/kmz-exporter-compare/issues
 repository=https://github.com/AutoFYQ323/kmz-exporter-compare
 tags=kmz,kml,shapefile,shp,folder,compare,style,coordinates
 category=Vector
-changelog=1.0.5
+changelog=1.0.7
     KMZ export can use the full project, the current map view, or a drawn area, and can skip layers that are unchecked in the Layers panel.
     KMZ export, manual styling, and coordinate compare keep named schemes. A scheme loads only when Load scheme is clicked.
     Layer name and field compare follows folder paths and no longer lists QGIS fields that were not written to the KMZ.

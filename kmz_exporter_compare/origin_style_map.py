@@ -216,17 +216,17 @@ class KmzStyleMapDialog(QDialog):
         btnAuto.clicked.connect(self._auto_match)
         from .schemes import SchemeBar
 
-        self._schemes = SchemeBar("manual", self._manual_scheme, self)
+        self._schemes = SchemeBar("manual", self._manual_scheme, self, split=True)
         self._schemes.loadRequested.connect(self._load_manual_scheme)
         btnOk = self._make_action_button("导出KMZ/KML", "#43a047", "#2e7d32", QStyle.StandardPixmap.SP_DialogOkButton)
         btnOk.clicked.connect(self._on_accept)
         for button in (btnAuto, btnOk):
-            button.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
-            button.setMinimumHeight(44)
+            button.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            button.setFixedHeight(64)
         btnRow = QHBoxLayout()
         btnRow.setSpacing(8)
+        btnRow.addWidget(self._schemes, 2)
         btnRow.addWidget(btnAuto, 1)
-        btnRow.addWidget(self._schemes, 1)
         btnRow.addWidget(btnOk, 1)
         layout.addLayout(btnRow)
 

@@ -37,11 +37,13 @@ from qgis.PyQt.QtWidgets import (
     QWidget,
 )
 from qgis.core import (
+    QgsCoordinateReferenceSystem,
     QgsCoordinateTransform,
     QgsFeature,
     QgsField,
     QgsGeometry,
     QgsMessageLog,
+    QgsPointXY,
     QgsProject,
     QgsSpatialIndex,
     QgsUnitTypes,
@@ -66,7 +68,7 @@ from .origin_style_map import KmzStyleMapDialog
 from .qtutil import apply_taskbar_window, run_dialog, run_menu
 from .button_marks import decorate_button, styled_button
 from .schemes import SchemeBar, import_schemes, read_schemes, scheme_conflicts, shown_scheme_name
-from .coord_match import keyword_score as _keyword_score
+from .coord_match import assign_one_to_one, keyword_score as _keyword_score
 from .i18n import tr
 
 _STYLE_ROLE_HINT = "被替换图层提供几何和属性；参考图层提供图标和气泡样式。"
@@ -82,6 +84,7 @@ _ACCENT_DROP_STYLE = (
 _ACCENT_PATH_STYLE = "color: #1565c0; font-size: 11px;"
 
 _SETTINGS = "KMZExporterCompare"
+_DEFAULT_TOLERANCE_M = 0.20
 _POPUP = """
 QDialog { background-color: #ffffff; }
 QLabel { color: #37474f; font-size: 13px; }
@@ -478,7 +481,7 @@ def reset_saved_settings(host):
         panel.chkEmpty.setChecked(True)
         panel.editNullName.setText("NULL")
     if getattr(host, "_tolerance", None) is not None:
-        host._tolerance.setValue(0.00001)
+        host._tolerance.setValue(_DEFAULT_TOLERANCE_M)
         host._compare_type.setCurrentIndex(1)
         host._save_edit.setChecked(True)
         host._add_result.setChecked(True)
@@ -553,7 +556,7 @@ def _bundle_section(host, part):
         return {
             "path": getattr(host, "_coord_file_path", "") or "",
             "compare_type": compare.currentIndex() if compare is not None else 1,
-            "tolerance": tolerance.value() if tolerance is not None else 0.00001,
+            "tolerance": tolerance.value() if tolerance is not None else _DEFAULT_TOLERANCE_M,
             "save_edit": save_edit.isChecked() if save_edit is not None else True,
         }
     if part == "names":
@@ -636,7 +639,7 @@ def apply_bundle_data(host, data):
                 index = int(section.get("compare_type", 1) or 0)
                 host._compare_type.setCurrentIndex(1 if index else 0)
             if getattr(host, "_tolerance", None) is not None:
-                host._tolerance.setValue(float(section.get("tolerance", 0.00001) or 0))
+                host._tolerance.setValue(_tolerance_meters(section.get("tolerance", _DEFAULT_TOLERANCE_M)))
             if getattr(host, "_save_edit", None) is not None:
                 host._save_edit.setChecked(bool(section.get("save_edit", True)))
             path = section.get("path") or ""
@@ -1371,10 +1374,10 @@ def build_coords_page(host):
     host._compare_type.addItems(["重叠部分", "不重叠部分"])
     host._compare_type.setCurrentIndex(1)
     host._tolerance = QDoubleSpinBox()
-    host._tolerance.setDecimals(6)
-    host._tolerance.setRange(0, 1)
-    host._tolerance.setSingleStep(0.00001)
-    host._tolerance.setValue(0.00001)
+    host._tolerance.setDecimals(2)
+    host._tolerance.setRange(0, 100000)
+    host._tolerance.setSingleStep(0.01)
+    host._tolerance.setValue(_DEFAULT_TOLERANCE_M)
     host._save_edit = QCheckBox("保存编辑模式")
     host._save_edit.setChecked(True)
     host._save_edit.setToolTip("只保存并退出已配对图层的编辑")
@@ -1392,16 +1395,14 @@ def build_coords_page(host):
     options.addWidget(host._save_edit)
     options.addWidget(host._add_result)
     buttons = QHBoxLayout()
-    home = _home_button(host)
-    schemes = SchemeBar("coords", lambda: _coord_scheme(host), page)
+    schemes = SchemeBar("coords", lambda: _coord_scheme(host), page, split=True)
     host._coord_schemes = schemes
     schemes.loadRequested.connect(lambda data: _apply_coord_scheme(host, data))
-    run = styled_button("批量运行对比", mark_key="run")
-    home.setStyleSheet("QPushButton { padding: 4px 8px; min-height: 40px; background-color: #607d8b; color: white; border: none; border-radius: 4px; } QPushButton:hover { background-color: #546e7a; }")
-    run.setStyleSheet("QPushButton { padding: 4px 8px; min-height: 40px; background-color: #4CAF50; color: white; border: none; border-radius: 4px; } QPushButton:hover { background-color: #45a049; }")
+    run = styled_button("运行", mark_key="run")
+    run.setFixedHeight(64)
+    run.setStyleSheet("QPushButton { padding: 4px 8px; min-height: 0px; background-color: #4CAF50; color: white; border: none; border-radius: 4px; } QPushButton:hover { background-color: #45a049; }")
     run.clicked.connect(lambda: run_coords(host))
-    buttons.addWidget(home, 1)
-    buttons.addWidget(schemes, 1)
+    buttons.addWidget(schemes, 2)
     buttons.addWidget(run, 1)
     buttons.setSpacing(8)
     run_box = QFrame()
@@ -1710,13 +1711,28 @@ def _map_unit_name():
     return tr(names.get(unit, "未知"))
 
 
+def _tolerance_meters(raw):
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return _DEFAULT_TOLERANCE_M
+    if value < 0:
+        return _DEFAULT_TOLERANCE_M
+    if 0 < value < 0.005:
+        return _DEFAULT_TOLERANCE_M
+    return value
+
+
 def _refresh_tolerance_label(host):
     label = getattr(host, "lblTolerance", None)
     if label is None:
         return
-    unit = _map_unit_name()
-    label.setText(tr("容差({0})：").format(unit))
-    label.setToolTip(tr("按当前工程坐标系的长度单位，现在是{0}。").format(unit))
+    label.setText(tr("容差(米)："))
+    tip = tr("按米计算。1.00 是 1 米，0.01 是 1 厘米。默认 0.20 米。也可以设成 0。")
+    label.setToolTip(tip)
+    box = getattr(host, "_tolerance", None)
+    if box is not None:
+        box.setToolTip(tip)
 
 
 def _refresh_coord_layers(host):
@@ -2026,7 +2042,7 @@ def _coord_scheme(host):
     tolerance = getattr(host, "_tolerance", None)
     return {
         "compare_type": compare.currentIndex() if compare is not None else 1,
-        "tolerance": tolerance.value() if tolerance is not None else 0.00001,
+        "tolerance": tolerance.value() if tolerance is not None else _DEFAULT_TOLERANCE_M,
         "save_edit": bool(host._save_edit.isChecked()) if getattr(host, "_save_edit", None) is not None else True,
         "add_result": bool(host._add_result.isChecked()) if getattr(host, "_add_result", None) is not None else True,
         "show_empty": bool(getattr(host, "_coord_show_empty", True)),
@@ -2045,9 +2061,9 @@ def _apply_coord_scheme(host, data):
         host._compare_type.setCurrentIndex(1 if index else 0)
     if "tolerance" in data and getattr(host, "_tolerance", None) is not None:
         try:
-            host._tolerance.setValue(float(data.get("tolerance", 0.00001) or 0))
+            host._tolerance.setValue(_tolerance_meters(data.get("tolerance", _DEFAULT_TOLERANCE_M)))
         except (TypeError, ValueError):
-            host._tolerance.setValue(0.00001)
+            host._tolerance.setValue(_DEFAULT_TOLERANCE_M)
     if "save_edit" in data and getattr(host, "_save_edit", None) is not None:
         host._save_edit.setChecked(bool(data.get("save_edit")))
     if "add_result" in data and getattr(host, "_add_result", None) is not None:
@@ -2069,7 +2085,7 @@ def _save_coord_config(host):
     compare = getattr(host, "_compare_type", None)
     tolerance = getattr(host, "_tolerance", None)
     _write("coordCompareType", compare.currentIndex() if compare is not None else 1)
-    _write("coordTolerance", tolerance.value() if tolerance is not None else 0.00001)
+    _write("coordTolerance", tolerance.value() if tolerance is not None else _DEFAULT_TOLERANCE_M)
     _write("coordSaveEdit", "true" if host._save_edit.isChecked() else "false")
     _write("coordAddResult", "true" if host._add_result.isChecked() else "false")
     _write("coordShowEmpty", "true" if getattr(host, "_coord_show_empty", True) else "false")
@@ -2086,7 +2102,7 @@ def _apply_saved_coord(host):
     tolerance = _read("coordTolerance", "")
     if tolerance != "" and getattr(host, "_tolerance", None) is not None:
         try:
-            host._tolerance.setValue(float(tolerance))
+            host._tolerance.setValue(_tolerance_meters(tolerance))
         except ValueError:
             pass
     if _read("coordSaveEdit", "") != "":
@@ -2271,20 +2287,210 @@ def _commit_coord_edits(layer_ids, save_edit):
     return True, ""
 
 
-def _geometry_in_project_crs(geometry, layer):
+def _flat_parts(geometry):
     if geometry is None or geometry.isEmpty():
-        return None
+        return []
+    source = QgsGeometry(geometry)
+    abstract = source.constGet()
+    if abstract is None:
+        return []
+    clone = abstract.clone()
+    try:
+        if QgsWkbTypes.hasZ(clone.wkbType()):
+            clone.dropZValue()
+        if QgsWkbTypes.hasM(clone.wkbType()):
+            clone.dropMValue()
+    except Exception:
+        clone = abstract.clone()
+    flat = QgsGeometry(clone)
+    if flat.isEmpty():
+        return []
+    if not flat.isMultipart():
+        return [flat]
+    parts = []
+    for part in flat.asGeometryCollection():
+        if part is None or part.isEmpty():
+            continue
+        if part.isMultipart():
+            parts.extend(_flat_parts(part))
+        else:
+            parts.append(part)
+    return parts
+
+
+def _feature_label(feature, layer):
+    fields = layer.fields()
+    idx = fields.lookupField("name")
+    if idx >= 0:
+        text = feature.attribute(idx)
+        if text not in (None, ""):
+            shown = str(text).strip()
+            if shown:
+                return shown
+    display = ""
+    try:
+        display = layer.displayField() or ""
+    except Exception:
+        display = ""
+    if display:
+        idx = fields.lookupField(display)
+        if idx >= 0:
+            text = feature.attribute(idx)
+            if text not in (None, ""):
+                shown = str(text).strip()
+                if shown:
+                    return shown
+    return str(feature.id())
+
+
+def _transform_copy(geometry, source, dest):
     copy = QgsGeometry(geometry)
-    dest = QgsProject.instance().crs()
-    src = layer.crs()
-    if not dest.isValid() or not src.isValid() or src == dest:
+    if copy.isEmpty() or not source.isValid() or not dest.isValid():
+        return None
+    if source == dest:
         return copy
     try:
-        transform = QgsCoordinateTransform(src, dest, QgsProject.instance().transformContext())
-        copy.transform(transform)
+        transform = QgsCoordinateTransform(source, dest, QgsProject.instance().transformContext())
+        if copy.transform(transform) != 0:
+            return None
     except Exception:
         return None
+    if copy.isEmpty():
+        return None
     return copy
+
+
+def _meter_crs(lon, lat):
+    lat = max(-89.9, min(89.9, float(lat)))
+    lon = ((float(lon) + 180.0) % 360.0) - 180.0
+    proj = "+proj=aeqd +lat_0={0:.8f} +lon_0={1:.8f} +datum=WGS84 +units=m +no_defs".format(lat, lon)
+    crs = QgsCoordinateReferenceSystem()
+    created = False
+    if hasattr(QgsCoordinateReferenceSystem, "fromProj"):
+        try:
+            crs = QgsCoordinateReferenceSystem.fromProj(proj)
+            created = bool(crs.isValid())
+        except Exception:
+            created = False
+    if not created:
+        crs = QgsCoordinateReferenceSystem()
+        try:
+            created = bool(crs.createFromProj(proj)) and crs.isValid()
+        except Exception:
+            created = False
+    if created:
+        return crs
+    fallback = QgsCoordinateReferenceSystem("EPSG:3857")
+    if fallback.isValid():
+        return fallback
+    return None
+
+
+def _wgs84_anchor(layers):
+    wgs = QgsCoordinateReferenceSystem("EPSG:4326")
+    context = QgsProject.instance().transformContext()
+    for layer in layers:
+        if layer is None or not layer.isValid():
+            continue
+        src = layer.crs()
+        transform = None
+        if src.isValid() and src != wgs:
+            try:
+                transform = QgsCoordinateTransform(src, wgs, context)
+            except Exception:
+                transform = None
+        for feature in layer.getFeatures():
+            geom = feature.geometry()
+            if geom is None or geom.isEmpty():
+                continue
+            vertex = geom.vertexAt(0)
+            point = QgsGeometry.fromPointXY(QgsPointXY(vertex.x(), vertex.y()))
+            failed = False
+            if transform is not None:
+                try:
+                    failed = point.transform(transform) != 0
+                except Exception:
+                    failed = True
+            if failed or point.isEmpty():
+                continue
+            xy = point.asPoint()
+            if -180.0 <= xy.x() <= 180.0 and -90.0 <= xy.y() <= 90.0:
+                return xy.x(), xy.y()
+    return None
+
+
+def _meters_between(left, right):
+    if left is None or right is None or left.isEmpty() or right.isEmpty():
+        return -1.0
+    try:
+        left_type = QgsWkbTypes.geometryType(left.wkbType())
+        right_type = QgsWkbTypes.geometryType(right.wkbType())
+        point = QgsWkbTypes.GeometryType.PointGeometry
+        if left_type == point and right_type == point:
+            return float(left.asPoint().distance(right.asPoint()))
+        if hasattr(left, "hausdorffDistanceDensify"):
+            dist = left.hausdorffDistanceDensify(right, 0.25)
+        else:
+            dist = left.hausdorffDistance(right)
+        dist = float(dist)
+    except Exception:
+        return -1.0
+    return dist
+
+
+def _result_wkb(layer):
+    wkb = layer.wkbType()
+    try:
+        wkb = QgsWkbTypes.dropZ(wkb)
+        wkb = QgsWkbTypes.dropM(wkb)
+        wkb = QgsWkbTypes.singleType(wkb)
+    except Exception:
+        wkb = layer.wkbType()
+    return wkb
+
+
+def _collect_compare_rows(layer, meter_crs, project_crs, side):
+    rows = []
+    skipped = 0
+    layer_name = layer.name() or ""
+    for feature in layer.getFeatures():
+        if not feature.hasGeometry():
+            continue
+        parts = _flat_parts(feature.geometry())
+        if not parts:
+            skipped += 1
+            continue
+        label = _feature_label(feature, layer)
+        for part in parts:
+            meter = _transform_copy(part, layer.crs(), meter_crs)
+            shown = _transform_copy(part, layer.crs(), project_crs)
+            if meter is None or shown is None:
+                skipped += 1
+                continue
+            rows.append((shown, meter, label, layer_name, side))
+    return rows, skipped
+
+
+def _matched_indexes(main_rows, kmz_rows, tolerance):
+    tol = max(0.0, float(tolerance or 0))
+    index = QgsSpatialIndex()
+    for idx, row in enumerate(kmz_rows):
+        probe = QgsFeature()
+        probe.setId(idx + 1)
+        probe.setGeometry(row[1])
+        index.addFeature(probe)
+    pairs = []
+    for i, row in enumerate(main_rows):
+        box = row[1].boundingBox()
+        box.grow(tol)
+        for fid in index.intersects(box):
+            j = int(fid) - 1
+            if j < 0 or j >= len(kmz_rows):
+                continue
+            dist = _meters_between(row[1], kmz_rows[j][1])
+            if dist >= 0 and dist <= tol:
+                pairs.append((dist, i, j))
+    return assign_one_to_one(pairs)
 
 
 def _add_result_layer(layer):
@@ -2304,59 +2510,33 @@ def _compare_pair(main_layer, kmz_layer, compare_type, tolerance, add_result=Tru
     main_type = QgsWkbTypes.geometryType(main_layer.wkbType())
     if main_type != QgsWkbTypes.geometryType(kmz_layer.wkbType()):
         return tr("失败：原图层与KMZ导回层几何类型不匹配")
-    main_features = [feature for feature in main_layer.getFeatures() if feature.hasGeometry()]
-    kmz_features = [feature for feature in kmz_layer.getFeatures() if feature.hasGeometry()]
-    skipped = 0
-    kmz_geom = {}
-    index = QgsSpatialIndex()
-    for kmz_index, kmz_feature in enumerate(kmz_features):
-        geom = _geometry_in_project_crs(kmz_feature.geometry(), kmz_layer)
-        if geom is None or geom.isEmpty():
-            skipped += 1
-            continue
-        kmz_geom[kmz_index] = geom
-        probe = QgsFeature()
-        probe.setId(kmz_index)
-        probe.setGeometry(geom)
-        index.addFeature(probe)
-    main_geom = {}
-    for main_index, main_feature in enumerate(main_features):
-        geom = _geometry_in_project_crs(main_feature.geometry(), main_layer)
-        if geom is None or geom.isEmpty():
-            skipped += 1
-            continue
-        main_geom[main_index] = geom
-    main_hit = set()
-    kmz_hit = set()
-    reach = float(tolerance or 0)
-    for main_index, geom in main_geom.items():
-        box = geom.boundingBox()
-        box.grow(reach)
-        for kmz_index in index.intersects(box):
-            other = kmz_geom.get(kmz_index)
-            if other is None:
-                continue
-            try:
-                near = geom.distance(other) <= reach
-            except Exception:
-                near = False
-            if near:
-                main_hit.add(main_index)
-                kmz_hit.add(kmz_index)
+    anchor = _wgs84_anchor((main_layer, kmz_layer))
+    meter_crs = _meter_crs(anchor[0], anchor[1]) if anchor is not None else None
+    if meter_crs is None or not meter_crs.isValid():
+        return tr("失败：无法换算成米，请检查图层坐标系。")
+    project_crs = QgsProject.instance().crs()
+    if not project_crs.isValid():
+        project_crs = main_layer.crs()
+    main_rows, skip_main = _collect_compare_rows(main_layer, meter_crs, project_crs, "main")
+    kmz_rows, skip_kmz = _collect_compare_rows(kmz_layer, meter_crs, project_crs, "kmz")
+    skipped = skip_main + skip_kmz
+    main_hit, kmz_hit, links = _matched_indexes(main_rows, kmz_rows, tolerance)
+    blank = tr("无")
     chosen = []
     if compare_type == 0:
         title = tr("重叠检测结果")
-        for index_hit, geom in main_geom.items():
-            if index_hit in main_hit:
-                chosen.append((QgsGeometry(geom), "main"))
+        for left, right in sorted(links.items()):
+            main = main_rows[left]
+            kmz = kmz_rows[right]
+            chosen.append((main[0], main[3], main[2], kmz[3], kmz[2]))
     else:
         title = tr("不重叠检测结果")
-        for index_hit, geom in main_geom.items():
-            if index_hit not in main_hit:
-                chosen.append((QgsGeometry(geom), "main"))
-        for index_hit, geom in kmz_geom.items():
-            if index_hit not in kmz_hit:
-                chosen.append((QgsGeometry(geom), "kmz"))
+        for idx, row in enumerate(main_rows):
+            if idx not in main_hit:
+                chosen.append((row[0], row[3], row[2], blank, blank))
+        for idx, row in enumerate(kmz_rows):
+            if idx not in kmz_hit:
+                chosen.append((row[0], blank, blank, row[3], row[2]))
     note = ""
     if skipped:
         note = tr("变换失败已跳过 {0} 个要素。").format(skipped)
@@ -2364,33 +2544,26 @@ def _compare_pair(main_layer, kmz_layer, compare_type, tolerance, add_result=Tru
         empty = tr("无重叠结果") if compare_type == 0 else tr("无不重叠结果")
         return empty if not note else empty + " " + note
     result_name = "{0}_{1}".format(main_layer.name(), title)
-    project_crs = QgsProject.instance().crs()
-    auth = project_crs.authid() if project_crs.isValid() and project_crs.authid() else main_layer.crs().authid()
+    auth = project_crs.authid() if project_crs.isValid() and project_crs.authid() else ""
     result = QgsVectorLayer(
-        "{0}?crs={1}".format(QgsWkbTypes.displayString(main_layer.wkbType()), auth or ""),
+        "{0}?crs={1}".format(QgsWkbTypes.displayString(_result_wkb(main_layer)), auth),
         result_name,
         "memory",
     )
     if project_crs.isValid():
         result.setCrs(project_crs)
     provider = result.dataProvider()
-    if compare_type == 0:
-        provider.addAttributes([QgsField("Name", QVariant.String, "text", 100)])
-    else:
-        provider.addAttributes([
-            QgsField("Name1", QVariant.String, "text", 100),
-            QgsField("Name2", QVariant.String, "text", 100),
-        ])
+    provider.addAttributes([
+        QgsField(tr("工程图层"), QVariant.String, "text", 254),
+        QgsField(tr("工程要素"), QVariant.String, "text", 254),
+        QgsField(tr("KMZ图层"), QVariant.String, "text", 254),
+        QgsField(tr("KMZ要素"), QVariant.String, "text", 254),
+    ])
     result.updateFields()
-    for geometry, tag in chosen:
+    for shown, project_layer, project_name, kmz_layer, kmz_name in chosen:
         feature = QgsFeature(result.fields())
-        feature.setGeometry(geometry)
-        if compare_type == 0:
-            feature.setAttributes([main_layer.name()])
-        elif tag == "main":
-            feature.setAttributes(["", main_layer.name()])
-        else:
-            feature.setAttributes([kmz_layer.name(), ""])
+        feature.setGeometry(shown)
+        feature.setAttributes([project_layer, project_name, kmz_layer, kmz_name])
         provider.addFeature(feature)
     result.updateExtents()
     if add_result:

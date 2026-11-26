@@ -307,31 +307,48 @@ class SchemeBar(QWidget):
 
     loadRequested = pyqtSignal(object)
 
-    def __init__(self, library, capture, parent=None, stacked=False):
+    def __init__(self, library, capture, parent=None, stacked=False, split=False):
         super(SchemeBar, self).__init__(parent)
         self._library = library
         self._capture = capture
         self.list = None
         self.combo = None
         migrate_library(library)
-        if stacked:
+        if stacked or split:
             self.list = QListWidget()
             self.list.setObjectName("schemeList")
             self.list.setSelectionMode(QListWidget.SelectionMode.SingleSelection)
             self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
             self.list.setTextElideMode(Qt.TextElideMode.ElideRight)
             self.list.setMinimumWidth(0)
-            self.list.setFixedHeight(78)
-            self.list.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-            self.btn_manage = stacked_button("方案管理", "save", self)
-            self.btn_load = stacked_button("加载方案", "import_mode", self)
             lay = QHBoxLayout(self)
             lay.setContentsMargins(0, 0, 0, 0)
             lay.setSpacing(6)
-            lay.addWidget(self.list, 3)
-            lay.addWidget(self.btn_manage, 2)
-            lay.addWidget(self.btn_load, 2)
-            self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            if split:
+                self.list.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+                self.btn_manage = styled_button("方案管理")
+                self.btn_load = styled_button("加载方案")
+                buttons = QWidget()
+                stack = QVBoxLayout(buttons)
+                stack.setContentsMargins(0, 0, 0, 0)
+                stack.setSpacing(4)
+                for button in (self.btn_manage, self.btn_load):
+                    button.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+                    button.setMinimumHeight(0)
+                    stack.addWidget(button, 1)
+                lay.addWidget(self.list, 3)
+                lay.addWidget(buttons, 2)
+                self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+                self.setFixedHeight(64)
+            else:
+                self.list.setFixedHeight(78)
+                self.list.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+                self.btn_manage = stacked_button("方案管理", "save", self)
+                self.btn_load = stacked_button("加载方案", "import_mode", self)
+                lay.addWidget(self.list, 3)
+                lay.addWidget(self.btn_manage, 2)
+                lay.addWidget(self.btn_load, 2)
+                self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         else:
             self.combo = _NoWheelCombo()
             self.combo.setObjectName("schemeCombo")

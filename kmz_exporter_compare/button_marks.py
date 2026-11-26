@@ -65,6 +65,7 @@ TEXT_TO_MARK = {
     "选择参考图层": "select",
     "开始对比": "compare",
     "批量运行对比": "run",
+    "运行": "run",
     "执行替换": "manual",
     "执行替换并导出（输出图层）": "export",
     "自动匹配": "match",
