@@ -18,6 +18,13 @@ from qgis.PyQt.QtCore import QDate, QDateTime, QPointF, QSize, Qt, QTime
 from qgis.PyQt.QtGui import QColor
 from qgis.PyQt.QtWidgets import QComboBox
 from .export_groups import count_bare_folders, should_write_empty_group, tree_has_group
+from .export_scope import (
+    feature_in_layer_scope,
+    iter_layer_features,
+    layer_scope_state,
+    legend_checked,
+    transformed_geometry,
+)
 from .i18n import tr
 from qgis.core import (
     NULL,
@@ -2325,7 +2332,7 @@ def _write_kml_package(output_path, kml_bytes, extra_bytes=None, extra_paths=Non
                 zf.write(src, name)
 
 
-def export_project_kmz(output_path, show_summary, include_empty=False, on_progress=None, name_field="Name", selection=None, empty_name="NULL"):
+def export_project_kmz(output_path, show_summary, include_empty=False, on_progress=None, name_field="Name", selection=None, empty_name="NULL", scope_mode="all", scope_polygon=None, scope_crs=None, legend_only=False):
     """按图层树导出 KMZ。样式取地图上的单一符号、分类、分级。
     selection 为 None 时导出全部图层。否则只导出 selection['layers'] 里勾选的图层，
     文件夹名和要素名称字段按里面的填写。"""
@@ -2416,6 +2423,9 @@ def export_project_kmz(output_path, show_summary, include_empty=False, on_progre
             if not spatial:
                 skipped.append(tr("{0}（没有几何）").format(legend))
                 continue
+            if legend_only and not legend_checked(layer):
+                skipped.append(tr("{0}（图层面板未勾选）").format(legend))
+                continue
             if (not include_empty) and _layer_has_no_features(layer):
                 skipped.append(tr("{0}（元素为空）").format(legend))
                 continue
@@ -2461,20 +2471,21 @@ def export_project_kmz(output_path, show_summary, include_empty=False, on_progre
                     split_mode = ""
             columns = _kmz_export_columns(layer, field_specs)
             schema_id = _kmz_add_schema(ctx, columns) if columns else None
+            scope_state = layer_scope_state(layer, scope_mode, scope_polygon, scope_crs)
             rows = []
             if not _layer_has_no_features(layer):
-                for feature in layer.getFeatures():
+                for feature in iter_layer_features(layer, scope_state):
+                    if not feature_in_layer_scope(feature, scope_state):
+                        continue
                     try:
                         geom = QgsGeometry(feature.geometry())
                     except Exception:
                         geom = None
                     if geom is None or geom.isNull() or geom.isEmpty():
                         continue
-                    if transform is not None:
-                        try:
-                            geom.transform(transform)
-                        except Exception:  # nosec B112
-                            continue
+                    geom = transformed_geometry(geom, transform)
+                    if geom is None:
+                        continue
                     try:
                         style_id = _kmz_style_for_feature(ctx, state, feature)
                     except Exception:

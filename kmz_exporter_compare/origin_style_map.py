@@ -187,7 +187,6 @@ class KmzStyleMapDialog(QDialog):
             "关闭：沿用参考 KMZ 的名称（如 QGIS Export）。"
         )
         self.chkSourceRoot.toggled.connect(self._on_source_root_toggled)
-        self._load_saved_flags()
         from .i18n import tr
         for box in (
             self.chkRefStructure, self.chkFuzzy, self.chkGeomFilter,
@@ -215,17 +214,19 @@ class KmzStyleMapDialog(QDialog):
 
         btnAuto = self._make_action_button("自动匹配", "#1976d2", "#1565c0", QStyle.StandardPixmap.SP_BrowserReload)
         btnAuto.clicked.connect(self._auto_match)
-        btnSave = self._make_action_button("保存配置", "#1565c0", "#0d47a1", QStyle.StandardPixmap.SP_DialogSaveButton)
-        btnSave.clicked.connect(self._save_page_config)
+        from .schemes import SchemeBar
+
+        self._schemes = SchemeBar("manual", self._manual_scheme, self)
+        self._schemes.loadRequested.connect(self._load_manual_scheme)
         btnOk = self._make_action_button("导出KMZ/KML", "#43a047", "#2e7d32", QStyle.StandardPixmap.SP_DialogOkButton)
         btnOk.clicked.connect(self._on_accept)
-        for button in (btnAuto, btnSave, btnOk):
+        for button in (btnAuto, btnOk):
             button.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
             button.setMinimumHeight(44)
         btnRow = QHBoxLayout()
         btnRow.setSpacing(8)
         btnRow.addWidget(btnAuto, 1)
-        btnRow.addWidget(btnSave, 1)
+        btnRow.addWidget(self._schemes, 1)
         btnRow.addWidget(btnOk, 1)
         layout.addLayout(btnRow)
 
@@ -345,6 +346,44 @@ class KmzStyleMapDialog(QDialog):
     def _fit_option_labels(self):
         for box in self._option_boxes():
             box._apply()
+
+    def _manual_scheme(self):
+        return {
+            "use_ref": self.chkRefStructure.isChecked(),
+            "use_source_root": self.chkSourceRoot.isChecked(),
+            "fuzzy": self.chkFuzzy.isChecked(),
+            "geom_filter": self.chkGeomFilter.isChecked(),
+            "hide_matched": self.chkHideMatched.isChecked(),
+            "assignments": self.ref_layer_assignments(),
+        }
+
+    def _load_manual_scheme(self, data):
+        if not isinstance(data, dict):
+            return
+        if "use_ref" in data:
+            self.chkRefStructure.setChecked(bool(data.get("use_ref")))
+        if "use_source_root" in data:
+            self.chkSourceRoot.setChecked(bool(data.get("use_source_root")))
+        if "fuzzy" in data:
+            self.chkFuzzy.setChecked(bool(data.get("fuzzy")))
+        if "geom_filter" in data:
+            self.chkGeomFilter.setChecked(bool(data.get("geom_filter")))
+        if "hide_matched" in data:
+            self.chkHideMatched.setChecked(bool(data.get("hide_matched")))
+        self._filling = True
+        for item in data.get("assignments") or []:
+            if not isinstance(item, dict):
+                continue
+            path = tuple(item.get("path") or ())
+            for index, brow in enumerate(self._b_rows):
+                row_path = tuple(brow.get("path") or (brow.get("name"),))
+                if row_path != path:
+                    continue
+                source = item.get("source") or ""
+                self._set_row(index, source, "手动" if source else "")
+                break
+        self._filling = False
+        self._rebuild_source_combos()
 
     def _save_page_config(self):
         from .i18n import tr

@@ -63,6 +63,8 @@ def stamp_tree(root):
             if _has_han(title):
                 widget.setProperty("titleMsgid", title)
                 widget.setWindowTitle(tr(title))
+        if isinstance(widget, QComboBox) and widget.objectName() == "schemeCombo":
+            continue
         if isinstance(widget, QComboBox) and not widget.property("itemMsgids"):
             texts = [widget.itemText(i) for i in range(widget.count())]
             if any(_has_han(item) for item in texts):
@@ -132,7 +134,7 @@ def retranslate_tree(root):
         if title and hasattr(widget, "setWindowTitle"):
             widget.setWindowTitle(tr(str(title)))
         items = widget.property("itemMsgids")
-        if items and isinstance(widget, QComboBox):
+        if items and isinstance(widget, QComboBox) and widget.objectName() not in ("schemeCombo", "scopeCombo"):
             index = widget.currentIndex()
             widget.blockSignals(True)
             for row, source in enumerate(list(items)):

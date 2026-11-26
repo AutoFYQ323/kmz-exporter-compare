@@ -63,8 +63,9 @@ from .engine import (
 )
 from .origin_export import KmzExportDialog
 from .origin_style_map import KmzStyleMapDialog
-from .qtutil import apply_taskbar_window, run_dialog
+from .qtutil import apply_taskbar_window, run_dialog, run_menu
 from .button_marks import decorate_button, styled_button
+from .schemes import SchemeBar, import_schemes, read_schemes, scheme_conflicts, shown_scheme_name
 from .coord_match import keyword_score as _keyword_score
 from .i18n import tr
 
@@ -573,9 +574,21 @@ def _bundle_section(host, part):
     return {}
 
 
+def _bundle_parts(part):
+    if isinstance(part, (list, tuple)):
+        return [key for key in part if key and key != "all"]
+    if part == "all":
+        return [key for key, _title in BUNDLE_PARTS if key != "all"]
+    return [part] if part else []
+
+
 def bundle_document(host, part):
-    parts = [key for key, _title in BUNDLE_PARTS if key != "all"] if part == "all" else [part]
-    data = {"app": _BUNDLE_APP, "part": part}
+    parts = _bundle_parts(part)
+    data = {
+        "app": _BUNDLE_APP,
+        "part": parts[0] if len(parts) == 1 else "partial",
+        "parts": parts,
+    }
     for key in parts:
         data[key] = _bundle_section(host, key)
     return data
@@ -595,8 +608,8 @@ def apply_bundle_data(host, data):
         data = {"app": _BUNDLE_APP, "part": "export", "export": data}
     if data.get("app") != _BUNDLE_APP:
         return ""
-    part = data.get("part") or "all"
-    keys = [key for key, _title in BUNDLE_PARTS if key != "all"] if part == "all" else [part]
+    known = ("export", "manual", "auto", "coords", "names")
+    keys = [key for key in known if isinstance(data.get(key), dict)]
     applied = []
     for key in keys:
         section = data.get(key)
@@ -649,14 +662,19 @@ def apply_bundle_data(host, data):
             applied.append("图层对比")
     if not applied:
         return ""
-    if part == "all":
-        return "全部配置"
-    return applied[0]
+    return ", ".join(tr(name) for name in applied)
 
 
 def save_bundle(host, part):
+    parts = _bundle_parts(part)
+    if not parts:
+        _msg(host, "导出", "请至少选择一项配置。", warning=True)
+        return
     start = _read("bundleDir")
-    name = tr(_BUNDLE_NAMES.get(part, "配置.json"))
+    if len(parts) == 1:
+        name = tr(_BUNDLE_NAMES.get(parts[0], "配置.json"))
+    else:
+        name = tr("部分配置.json")
     initial = os.path.join(start, name) if start else name
     path, _selected = QFileDialog.getSaveFileName(host, tr("导出配置"), initial, "JSON (*.json)")
     if not path:
@@ -665,12 +683,173 @@ def save_bundle(host, part):
         path += ".json"
     try:
         with open(path, "w", encoding="utf-8") as handle:
-            json.dump(bundle_document(host, part), handle, ensure_ascii=False, indent=2)
+            json.dump(bundle_document(host, parts), handle, ensure_ascii=False, indent=2)
     except Exception as exc:
         _msg(host, "导出", tr("没有写成文件：{0}").format(exc), warning=True)
         return
     _write("bundleDir", os.path.dirname(path))
     _msg(host, "导出", path)
+
+
+_SCHEME_FILES = {
+    "all": "全部方案.json",
+    "export": "导出KMZ方案.json",
+    "manual": "手动样式方案.json",
+    "coords": "坐标对比方案.json",
+}
+
+
+def _scheme_groups(selection):
+    grouped = {}
+    total = 0
+    for library, names in selection.items():
+        items = read_schemes(library)
+        if names is not None:
+            wanted = set(names)
+            items = [item for item in items if item["name"] in wanted]
+        if items:
+            grouped[library] = items
+            total += len(items)
+    return grouped, total
+
+
+def _write_scheme_file(host, grouped, suggested):
+    start = _read("bundleDir")
+    name = tr(suggested)
+    initial = os.path.join(start, name) if start else name
+    path, _selected = QFileDialog.getSaveFileName(host, tr("导出配置"), initial, "JSON (*.json)")
+    if not path:
+        return
+    if not path.lower().endswith(".json"):
+        path += ".json"
+    document = {"app": _BUNDLE_APP, "kind": "schemes", "schemes": grouped}
+    try:
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(document, handle, ensure_ascii=False, indent=2)
+    except Exception as exc:
+        _msg(host, "导出", tr("没有写成文件：{0}").format(exc), warning=True)
+        return
+    _write("bundleDir", os.path.dirname(path))
+    _msg(host, "导出", path)
+
+
+def export_all_schemes(host):
+    grouped, total = _scheme_groups({"export": None, "manual": None, "coords": None})
+    if total == 0:
+        _msg(host, "导出", "当前没有可导出的方案。", warning=True)
+        return
+    _write_scheme_file(host, grouped, _SCHEME_FILES["all"])
+
+
+def _export_checked_schemes(host, library, names):
+    if not names:
+        _msg(host, "导出", "请至少选择一个方案。", warning=True)
+        return
+    grouped, total = _scheme_groups({library: names})
+    if total == 0:
+        _msg(host, "导出", "请至少选择一个方案。", warning=True)
+        return
+    _write_scheme_file(host, grouped, _SCHEME_FILES.get(library, _SCHEME_FILES["all"]))
+
+
+def _popup_at(menu, anchor):
+    if anchor is not None:
+        run_menu(menu, anchor.mapToGlobal(anchor.rect().bottomLeft()))
+        return
+    from qgis.PyQt.QtGui import QCursor
+    run_menu(menu, QCursor.pos())
+
+
+def show_scheme_picker(host, library, anchor):
+    """Multi-select list of one library, shown beside the toolbar button."""
+    from qgis.PyQt.QtWidgets import QMenu, QWidgetAction
+
+    stored = read_schemes(library)
+    if not stored:
+        _msg(host, "导出", "这个类别还没有方案。", warning=True)
+        return
+    menu = QMenu(host)
+    panel = QWidget()
+    lay = QVBoxLayout(panel)
+    lay.setContentsMargins(8, 8, 8, 8)
+    lay.setSpacing(6)
+    listing = QListWidget()
+    listing.setObjectName("schemeList")
+    listing.setSelectionMode(QListWidget.SelectionMode.NoSelection)
+    listing.setMinimumWidth(220)
+    listing.setMaximumHeight(220)
+    for item in stored:
+        row = QListWidgetItem(shown_scheme_name(item["name"]))
+        row.setData(Qt.ItemDataRole.UserRole, item["name"])
+        row.setFlags(row.flags() | Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled)
+        row.setCheckState(Qt.CheckState.Checked)
+        listing.addItem(row)
+    lay.addWidget(listing)
+    go = styled_button("导出")
+    go.setMinimumHeight(32)
+
+    def accept():
+        names = []
+        for index in range(listing.count()):
+            row = listing.item(index)
+            if row.checkState() == Qt.CheckState.Checked:
+                names.append(str(row.data(Qt.ItemDataRole.UserRole) or ""))
+        menu.close()
+        _export_checked_schemes(host, library, names)
+
+    go.clicked.connect(accept)
+    lay.addWidget(go)
+    action = QWidgetAction(menu)
+    action.setDefaultWidget(panel)
+    menu.addAction(action)
+    _popup_at(menu, anchor)
+
+
+def _refresh_scheme_bars(host):
+    panel = getattr(host, "_export_panel", None)
+    bar = getattr(panel, "_schemes", None) if panel is not None else None
+    if bar is not None:
+        bar.reload()
+    bar = getattr(host, "_coord_schemes", None)
+    if bar is not None:
+        bar.reload()
+
+
+def _confirm_overwrite(host, names):
+    box = QMessageBox(host)
+    box.setIcon(QMessageBox.Icon.Question)
+    box.setWindowTitle(tr("导入配置"))
+    box.setText(tr("这些方案已存在：{0}。要覆盖吗？").format("、".join(names)))
+    box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+    yes = box.button(QMessageBox.StandardButton.Yes)
+    no = box.button(QMessageBox.StandardButton.No)
+    if yes is not None:
+        yes.setText(tr("确定"))
+    if no is not None:
+        no.setText(tr("取消"))
+    return run_dialog(box) == QMessageBox.StandardButton.Yes
+
+
+def import_scheme_document(host, data):
+    grouped = data.get("schemes") if isinstance(data, dict) else None
+    if not isinstance(grouped, dict):
+        return False
+    clean = {}
+    for library in ("export", "manual", "coords"):
+        items = grouped.get(library)
+        if isinstance(items, list) and items:
+            clean[library] = items
+    if not clean:
+        return False
+    clashes = scheme_conflicts(clean)
+    overwrite = _confirm_overwrite(host, clashes) if clashes else False
+    count = import_schemes(clean, overwrite)
+    _refresh_scheme_bars(host)
+    if count:
+        _msg(host, "导入", tr("已导入 {0} 个方案，未自动加载。").format(count))
+    else:
+        _msg(host, "导入", "没有导入新方案。")
+    return True
 
 
 def load_bundle(host):
@@ -683,6 +862,12 @@ def load_bundle(host):
             data = json.load(handle)
     except Exception as exc:
         _msg(host, "导入", tr("没有读成配置：{0}").format(exc), warning=True)
+        return
+    if isinstance(data, dict) and data.get("kind") == "schemes":
+        if not import_scheme_document(host, data):
+            _msg(host, "导入", "认不出这份配置。", warning=True)
+            return
+        _write("bundleDir", os.path.dirname(path))
         return
     title = apply_bundle_data(host, data)
     if not title:
@@ -739,6 +924,10 @@ def run_export(host, dialog):
             on_progress=on_progress,
             selection=selection,
             empty_name=dialog.null_name(),
+            scope_mode=dialog.scope_mode(),
+            scope_polygon=dialog._scope_polygon,
+            scope_crs=dialog._scope_crs,
+            legend_only=dialog.legend_only(),
         )
     except Exception as exc:
         ok, message = False, str(exc)
@@ -1020,8 +1209,8 @@ def build_manual_page(host):
     host._kmz_manual_a = None
     host._kmz_manual_b = None
     host._kmz_manual_map_path = _read("kmzManualMapPath")
-    host._kmz_manual_use_ref = _read("kmzManualUseRefStructure", "true") != "false"
-    host._kmz_manual_use_source_root = _read("kmzManualUseSourceRoot", "true") != "false"
+    host._kmz_manual_use_ref = True
+    host._kmz_manual_use_source_root = True
     saved_a = _read("kmzManualAPath") or _read("manualSrc")
     saved_b = _read("kmzManualBPath") or _read("manualRef") or _read("refPath")
     if saved_a and os.path.isfile(saved_a):
@@ -1204,15 +1393,15 @@ def build_coords_page(host):
     options.addWidget(host._add_result)
     buttons = QHBoxLayout()
     home = _home_button(host)
-    save = styled_button("保存配置", mark_key="save")
+    schemes = SchemeBar("coords", lambda: _coord_scheme(host), page)
+    host._coord_schemes = schemes
+    schemes.loadRequested.connect(lambda data: _apply_coord_scheme(host, data))
     run = styled_button("批量运行对比", mark_key="run")
     home.setStyleSheet("QPushButton { padding: 4px 8px; min-height: 40px; background-color: #607d8b; color: white; border: none; border-radius: 4px; } QPushButton:hover { background-color: #546e7a; }")
-    save.setStyleSheet("QPushButton { padding: 4px 8px; min-height: 40px; background-color: #1565c0; color: white; border: none; border-radius: 4px; } QPushButton:hover { background-color: #0d47a1; }")
     run.setStyleSheet("QPushButton { padding: 4px 8px; min-height: 40px; background-color: #4CAF50; color: white; border: none; border-radius: 4px; } QPushButton:hover { background-color: #45a049; }")
     run.clicked.connect(lambda: run_coords(host))
-    save.clicked.connect(lambda: _save_coord_config(host))
     buttons.addWidget(home, 1)
-    buttons.addWidget(save, 1)
+    buttons.addWidget(schemes, 1)
     buttons.addWidget(run, 1)
     buttons.setSpacing(8)
     run_box = QFrame()
@@ -1283,7 +1472,6 @@ def build_coords_page(host):
     saved = _read("coordFile")
     if saved and os.path.isfile(saved):
         _set_coord_file(host, saved, remember=False)
-    _apply_saved_coord(host)
     _refresh_tolerance_label(host)
     return page
 
@@ -1831,6 +2019,49 @@ def _left_source(host):
     if getattr(host, "_coord_mode", "file") == "qgis":
         return host._coord_qgis_layers, "_coord_src_order"
     return host._coord_file_layers, "_coord_file_order"
+
+
+def _coord_scheme(host):
+    compare = getattr(host, "_compare_type", None)
+    tolerance = getattr(host, "_tolerance", None)
+    return {
+        "compare_type": compare.currentIndex() if compare is not None else 1,
+        "tolerance": tolerance.value() if tolerance is not None else 0.00001,
+        "save_edit": bool(host._save_edit.isChecked()) if getattr(host, "_save_edit", None) is not None else True,
+        "add_result": bool(host._add_result.isChecked()) if getattr(host, "_add_result", None) is not None else True,
+        "show_empty": bool(getattr(host, "_coord_show_empty", True)),
+        "path": getattr(host, "_coord_file_path", "") or "",
+    }
+
+
+def _apply_coord_scheme(host, data):
+    if not isinstance(data, dict):
+        return
+    if "compare_type" in data and getattr(host, "_compare_type", None) is not None:
+        try:
+            index = int(data.get("compare_type", 1) or 0)
+        except (TypeError, ValueError):
+            index = 1
+        host._compare_type.setCurrentIndex(1 if index else 0)
+    if "tolerance" in data and getattr(host, "_tolerance", None) is not None:
+        try:
+            host._tolerance.setValue(float(data.get("tolerance", 0.00001) or 0))
+        except (TypeError, ValueError):
+            host._tolerance.setValue(0.00001)
+    if "save_edit" in data and getattr(host, "_save_edit", None) is not None:
+        host._save_edit.setChecked(bool(data.get("save_edit")))
+    if "add_result" in data and getattr(host, "_add_result", None) is not None:
+        host._add_result.setChecked(bool(data.get("add_result")))
+    if "show_empty" in data:
+        host._coord_show_empty = bool(data.get("show_empty"))
+        if getattr(host, "btnCoordEmpty", None) is not None:
+            host.btnCoordEmpty.setChecked(host._coord_show_empty)
+        _fill_coord_list(host, "file")
+        _fill_coord_list(host, "qgis")
+    path = data.get("path") or ""
+    if path and os.path.isfile(path):
+        _set_coord_file(host, path, remember=False)
+    _refresh_tolerance_label(host)
 
 
 def _save_coord_config(host):

@@ -69,6 +69,9 @@ TEXT_TO_MARK = {
     "执行替换并导出（输出图层）": "export",
     "自动匹配": "match",
     "刷新图层": "refresh",
+    "刷新": "refresh",
+    "方案管理": "save",
+    "加载方案": "import_mode",
     "已匹配": "matched",
     "未匹配": "unmatched",
     "导入 KML / KMZ": "import_mode",
@@ -262,6 +265,39 @@ def watch_button_fit(widget):
     widget.installEventFilter(filt)
     widget._button_fit_filter = filt
     return widget
+
+
+def stacked_button(text, mark_key, parent=None, icon_size=44, accent=""):
+    """Icon above the name. The Chinese source stays on msgid for language changes."""
+    from qgis.PyQt.QtCore import Qt
+    from qgis.PyQt.QtWidgets import QSizePolicy, QToolButton
+
+    from .i18n import tr
+
+    button = QToolButton(parent)
+    style = getattr(Qt, "ToolButtonStyle", None)
+    under = getattr(style, "ToolButtonTextUnderIcon", None) if style is not None else None
+    if under is None:
+        under = getattr(Qt, "ToolButtonTextUnderIcon")
+    button.setToolButtonStyle(under)
+    button.setIcon(mark_icon(mark_key, icon_size))
+    button.setIconSize(QSize(icon_size, icon_size))
+    button.setText(plain_button_text(tr(text)))
+    button.setProperty("msgid", text)
+    button.setProperty("fullText", "")
+    button.setToolTip("")
+    button.setAutoRaise(False)
+    button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+    button.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+    button.setMinimumHeight(icon_size + 28)
+    button.setMaximumHeight(icon_size + 34)
+    button.setStyleSheet(
+        "QToolButton {{ background: #ffffff; color: {color}; border: 1px solid #81c784;"
+        " border-radius: 6px; padding: 2px 2px; font-size: 12px; font-weight: bold; }}"
+        "QToolButton:hover {{ background: #f1f8e9; }}"
+        "QToolButton:pressed {{ background: #dcedc8; }}".format(color=accent or "#1b5e20")
+    )
+    return button
 
 
 def styled_button(text, mark_key=None, parent=None):

@@ -3,7 +3,7 @@
 Export a QGIS layer tree to KMZ or KML, reuse icons and balloons from a reference KMZ, and compare folder counts, names, fields, and coordinates.
 
 - **QGIS:** 3.28 through 4.99 (Qt 5 and Qt 6)
-- **Version:** 1.0.4
+- **Version:** 1.0.5
 - **License:** GNU GPL v2 (see `LICENSE`)
 - **Data:** local project layers and files you choose. This plugin does not download data or sign in to a website.
 
@@ -21,11 +21,11 @@ Restart QGIS completely. The menu and toolbar entry are **KMZ Exporter & Compare
 
 Home shows five jobs. The window is independent on the system taskbar and can minimize on its own.
 
-1. **Export KMZ:** choose layers, export names, display fields, categories, and an optional plain KML. Point icons and category colors match the QGIS map: single, categorized, and graduated symbols are written as they appear. A folder with no vector layer under it is listed and, when checked, is written as an empty folder. Bottom buttons: Select all/none, Back to home, Save settings, Export KMZ.
-2. **Manual styling:** select the layer to replace and a reference KMZ, pair folders when names differ, then apply icons and balloons. Geometry and attributes stay from the layer to replace.
+1. **Export KMZ:** choose layers, export names, display fields, categories, and an optional plain KML. Point icons and category colors match the QGIS map. The extent can be the full project, the current map, or a drawn area, and unchecked layers can be skipped. Schemes are a list; nothing loads until **Load scheme**.
+2. **Manual styling:** select the layer to replace and a reference KMZ, pair folders when names differ, then apply icons and balloons. Geometry and attributes stay from the layer to replace. Checks and pairs are a scheme and load only from **Load scheme**.
 3. **Automatic styling:** same layout; apply a reference KMZ when folder names already match.
-4. **Coordinate compare:** drag-pair layers, or auto-match names. Distance uses the **project CRS**. Top buttons: Back to home, Save settings, Batch run. Results go into a **KMZ comparison** group unless **Add to project** is off.
-5. **Layer compare:** feature counts and Name, point/line/polygon totals, or layer names and fields including field order (table: QGIS, KMZ, type, result). Copy the result or save a report.
+4. **Coordinate compare:** drag-pair layers, or auto-match names. Distance uses the **project CRS**. Compare options are a scheme and load only from **Load scheme**. Results go into a **KMZ comparison** group unless **Add to project** is off.
+5. **Layer compare:** feature counts and Name, point/line/polygon totals, or layer names and fields by folder path (table: QGIS, KMZ, type, result). Fields that were not written to the KMZ are not listed. Copy the result or save a report.
 
 Layer panel shortcuts such as clear data, edit mode, and copy layer are in **Layers Panel Tools**, not on this home page.
 

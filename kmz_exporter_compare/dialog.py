@@ -751,7 +751,7 @@ class MainDialog(QDialog):
         return icon
 
     def _show_export_menu(self):
-        from .origin_pages import BUNDLE_PARTS, save_bundle
+        from .origin_pages import BUNDLE_PARTS, export_all_schemes, show_scheme_picker
 
         menu = QMenu(self)
         icons = {
@@ -762,13 +762,21 @@ class MainDialog(QDialog):
         }
         for key, title in BUNDLE_PARTS:
             action = menu.addAction(icons.get(key, QIcon()), tr(title))
-            action.triggered.connect(lambda _checked=False, part=key: save_bundle(self, part))
+            action.setData(key)
         anchor = self.toolbar.widgetForAction(self.act_export_icon)
         if anchor is not None:
-            run_menu(menu, anchor.mapToGlobal(anchor.rect().bottomLeft()))
+            chosen = run_menu(menu, anchor.mapToGlobal(anchor.rect().bottomLeft()))
         else:
             from qgis.PyQt.QtGui import QCursor
-            run_menu(menu, QCursor.pos())
+            chosen = run_menu(menu, QCursor.pos())
+        if chosen is None:
+            return
+        key = str(chosen.data() or "")
+        if key == "all":
+            export_all_schemes(self)
+            return
+        if key in ("export", "manual", "coords"):
+            show_scheme_picker(self, key, anchor)
 
     def _import_bundle(self):
         from .origin_pages import load_bundle

@@ -79,6 +79,136 @@ def layer_field_issues(qgis_by_name, kmz_by_name):
     return issues
 
 
+def _fold_path(path):
+    out = []
+    for part in path or ():
+        text = (part or "").strip()
+        if text:
+            out.append(text.casefold())
+    return tuple(out)
+
+
+def _path_label(path):
+    parts = [(part or "").strip() for part in path or () if (part or "").strip()]
+    return " / ".join(parts)
+
+
+def _index_paths(items):
+    """First original path wins when two paths differ only by case."""
+    folded = {}
+    labels = {}
+    for path in items or ():
+        key = _fold_path(path)
+        if not key or key in folded:
+            continue
+        folded[key] = tuple((part or "").strip() for part in path if (part or "").strip())
+        labels[key] = _path_label(folded[key])
+    return folded, labels
+
+
+def layer_path_issues(qgis_groups, qgis_layers, kmz_groups, kmz_layers):
+    """Compare layer-tree paths. Container folders that match a QGIS group are silent.
+
+    qgis_layers / kmz_layers map a path tuple to a field list, or None when the
+    KMZ folder has no placemarks (an empty layer). Fields that were not written
+    into the KMZ are not reported as QGIS-only. Shared fields are still checked
+    for order. Same leaf names stay distinct because the path includes groups.
+    """
+    group_fold, group_label = _index_paths(qgis_groups)
+    kmz_group_fold, kmz_group_label = _index_paths(kmz_groups)
+    qgis_fold = {}
+    qgis_fields = {}
+    qgis_label = {}
+    for path, fields in (qgis_layers or {}).items():
+        key = _fold_path(path)
+        if not key or key in qgis_fold:
+            continue
+        qgis_fold[key] = path
+        qgis_fields[key] = list(fields or [])
+        qgis_label[key] = _path_label(path)
+    kmz_fold = {}
+    kmz_fields = {}
+    kmz_label = {}
+    for path, fields in (kmz_layers or {}).items():
+        key = _fold_path(path)
+        if not key or key in kmz_fold:
+            continue
+        kmz_fold[key] = path
+        kmz_fields[key] = None if fields is None else list(fields)
+        kmz_label[key] = _path_label(path)
+
+    issues = []
+    for key in sorted(qgis_fold, key=lambda item: qgis_label[item].casefold()):
+        if key in kmz_fold:
+            continue
+        issues.append({
+            "kind": "only_qgis",
+            "layer": qgis_label[key],
+            "qgis": qgis_label[key],
+            "kmz": "",
+            "detail": "",
+        })
+    for key in sorted(kmz_fold, key=lambda item: kmz_label[item].casefold()):
+        if key in qgis_fold:
+            continue
+        issues.append({
+            "kind": "only_kmz",
+            "layer": kmz_label[key],
+            "qgis": "",
+            "kmz": kmz_label[key],
+            "detail": "",
+        })
+    for key in sorted(kmz_group_fold, key=lambda item: kmz_group_label[item].casefold()):
+        if key in group_fold or key in qgis_fold:
+            continue
+        issues.append({
+            "kind": "only_kmz_group",
+            "layer": kmz_group_label[key],
+            "qgis": "",
+            "kmz": kmz_group_label[key],
+            "detail": "",
+        })
+    for key in sorted(set(qgis_fold) & set(kmz_fold), key=lambda item: qgis_label[item].casefold()):
+        left = qgis_fields.get(key) or []
+        right = kmz_fields.get(key)
+        if right is None:
+            continue
+        if not right and left:
+            issues.append({
+                "kind": "kmz_no_fields",
+                "layer": qgis_label[key],
+                "qgis": qgis_label[key],
+                "kmz": kmz_label[key],
+                "detail": "",
+            })
+            continue
+        q_set = {item.casefold(): item for item in left if item}
+        k_set = {item.casefold(): item for item in right if item}
+        only_k = [k_set[name] for name in k_set if name not in q_set]
+        if only_k:
+            issues.append({
+                "kind": "fields_only_kmz",
+                "layer": qgis_label[key],
+                "qgis": qgis_label[key],
+                "kmz": kmz_label[key],
+                "detail": ", ".join(only_k),
+            })
+        shared_q = [name for name in left if name and name.casefold() in k_set]
+        shared_k = [name for name in right if name and name.casefold() in q_set]
+        if [name.casefold() for name in shared_q] != [name.casefold() for name in shared_k] and (shared_q or shared_k):
+            issues.append({
+                "kind": "field_order",
+                "layer": qgis_label[key],
+                "qgis": qgis_label[key],
+                "kmz": kmz_label[key],
+                "detail": "QGIS: {0} | KMZ: {1}".format(
+                    " → ".join(shared_q) if shared_q else "—",
+                    " → ".join(shared_k) if shared_k else "—",
+                ),
+            })
+    return issues
+
+
 def _separated(a, b, tolerance):
     ab = a.get("bbox")
     bb = b.get("bbox")

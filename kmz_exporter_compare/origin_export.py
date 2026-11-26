@@ -2,7 +2,7 @@
 import json
 import os
 
-from qgis.PyQt.QtCore import QEvent, QRect, QSettings, QSize, Qt
+from qgis.PyQt.QtCore import QEvent, QRect, QSettings, QSize, Qt, QTimer
 from qgis.PyQt.QtGui import QBrush, QColor, QFont, QPainter, QPixmap
 from qgis.PyQt.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame, QGridLayout, QHBoxLayout,
@@ -13,8 +13,10 @@ from qgis.PyQt.QtWidgets import (
 from qgis.core import QgsProject, QgsSymbolLayerUtils, QgsVectorLayer
 
 from .qtutil import header_mode, run_dialog
-from .button_marks import decorate_button, styled_button
-from .i18n import tr
+from .button_marks import decorate_button, stacked_button, styled_button
+from .export_scope import ExportPolygonTool, canvas_scope, count_features_in_scope, legend_checked
+from .i18n import language_changed, tr
+from .schemes import SchemeBar
 
 from .engine import (
     _export_vector_tree,
@@ -236,6 +238,13 @@ class KmzExportDialog(QWidget):
         self._block = False
         self._unconfigured_full = ""
         self._applied_size = True
+        self._scope_polygon = None
+        self._scope_crs = None
+        self._scope_tool = None
+        self._prev_tool = None
+        self._scope_closing = False
+        self._count_pending = False
+        self._canvas_watched = False
         root = QVBoxLayout(self)
         root.setContentsMargins(12, 12, 12, 12)
         root.setSpacing(8)
@@ -264,6 +273,21 @@ class KmzExportDialog(QWidget):
         )
         self.tree.itemChanged.connect(self._on_item_changed)
         root.addWidget(self.tree, 1)
+        self.comboScope = NoWheelComboBox()
+        self.comboScope.setObjectName("scopeCombo")
+        self.comboScope.addItem("全部", "all")
+        self.comboScope.addItem("当前可见", "visible")
+        self.comboScope.addItem("手动选择区域", "polygon")
+        self.comboScope.setProperty("itemMsgids", ["全部", "当前可见", "手动选择区域"])
+        self.comboScope.setToolTip("全部不裁要素。当前可见只写出当前地图窗口里的要素。手动选择区域：左键加点，右键或回车结束，按 Esc 取消。")
+        self.comboScope.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.comboScope.setMinimumContentsLength(6)
+        self.comboScope.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.comboScope.setMinimumWidth(0)
+        self.comboScope.currentIndexChanged.connect(self._on_scope)
+        self.chkLegend = QCheckBox("仅勾选图层")
+        self.chkLegend.setToolTip("不勾选时，范围内的要素照样导出，即使该图层在图层面板里没勾选。")
+        self.chkLegend.toggled.connect(self._schedule_scope_counts)
         head = QHBoxLayout()
         head.setContentsMargins(0, 0, 0, 0)
         head.setSpacing(12)
@@ -298,59 +322,337 @@ class KmzExportDialog(QWidget):
         self._unconfigured_box = info_box
         head.addWidget(shared_box, 4)
         head.addWidget(info_box, 6)
-        root.addLayout(head)
         self.chkSummary = QCheckBox("显示摘要")
         self.chkSummary.setToolTip("字段总会写入 KMZ。勾选后，说明里再放一张字段表，供 Google Earth 左侧列表使用。")
         self.chkEmpty = QCheckBox("导出空图层")
         self.chkEmpty.setToolTip("勾选：没有要素的图层也写成空文件夹。不勾选：跳过这些图层。")
         self.editNullName = QLineEdit("NULL")
-        self.editNullName.setFixedWidth(200)
+        self.editNullName.setMinimumWidth(48)
+        self.editNullName.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.editNullName.setToolTip("没有显示字段，或这个字段的值为空时，要素名称写成这里的文字。")
         self._load_options()
         self.comboShared.currentIndexChanged.connect(self._apply_shared_field)
-        grid = QGridLayout()
-        grid.setHorizontalSpacing(4)
-        grid.setVerticalSpacing(4)
-        checks = QWidget()
-        check_row = QHBoxLayout(checks)
-        check_row.setContentsMargins(0, 0, 0, 0)
-        check_row.setSpacing(10)
-        check_row.addWidget(self.chkSummary)
-        check_row.addWidget(self.chkEmpty)
-        check_row.addStretch(1)
+        null_name = QLabel("空名称")
         null_box = QWidget()
         null_row = QHBoxLayout(null_box)
         null_row.setContentsMargins(0, 0, 0, 0)
         null_row.setSpacing(6)
-        null_row.addWidget(QLabel("空名称"))
-        null_row.addWidget(self.editNullName, 0)
-        null_row.addStretch(1)
-        grid.addWidget(checks, 0, 0)
-        grid.addWidget(null_box, 1, 0)
-        btn_toggle = styled_button("全选/全不选")
-        btn_home = styled_button("返回主页面")
-        btn_save = styled_button("保存配置", mark_key="save")
-        btn_ok = styled_button("导出KMZ")
-        for btn in (btn_toggle, btn_home, btn_save, btn_ok):
-            btn.setSizePolicy(QSizePolicy.Policy.MinimumExpanding, QSizePolicy.Policy.Expanding)
-            btn.setStyleSheet(self._BAR_BTN)
-            btn.setMinimumHeight(48)
-        btn_ok.setStyleSheet(
-            self._BAR_BTN + "QPushButton { color: #0d47a1; }"
-        )
+        null_row.addWidget(null_name, 0)
+        null_row.addWidget(self.editNullName, 1)
+        scope_row = QHBoxLayout()
+        scope_row.setContentsMargins(0, 0, 0, 0)
+        scope_row.setSpacing(8)
+        for piece in (
+            self.comboScope,
+            self.chkLegend,
+            self.chkSummary,
+            self.chkEmpty,
+            null_box,
+        ):
+            piece.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            scope_row.addWidget(piece, 1)
+        options = QWidget()
+        option_lay = QVBoxLayout(options)
+        option_lay.setContentsMargins(0, 0, 0, 0)
+        option_lay.setSpacing(4)
+        option_lay.addLayout(scope_row)
+        option_lay.addLayout(head)
+        root.addWidget(self._option_frame(options))
+        self._schemes = SchemeBar("export", self._snapshot, self, stacked=True)
+        self._schemes.loadRequested.connect(self._load_scheme)
+        btn_refresh = stacked_button("刷新", "refresh", self)
+        btn_toggle = stacked_button("全选/全不选", "toggle", self)
+        btn_home = stacked_button("返回主页面", "home", self)
+        btn_ok = stacked_button("导出KMZ", "export_kmz", self, accent="#0d47a1")
+        btn_refresh.clicked.connect(self._refresh_layers)
         btn_toggle.clicked.connect(self._toggle_all)
-        btn_ok.clicked.connect(self._accept_export)
         btn_home.clicked.connect(self._go_home)
-        btn_save.clicked.connect(self._save_page_config)
-        for column, btn in enumerate((btn_toggle, btn_home, btn_save, btn_ok), start=1):
-            grid.addWidget(btn, 0, column, 2, 1)
-            grid.setColumnStretch(column, 3)
-        grid.setColumnStretch(0, 2)
-        grid.setRowStretch(0, 1)
-        grid.setRowStretch(1, 1)
-        root.addLayout(grid)
+        btn_ok.clicked.connect(self._accept_export)
+        actions = QWidget()
+        action_row = QHBoxLayout(actions)
+        action_row.setContentsMargins(0, 0, 0, 0)
+        action_row.setSpacing(6)
+        for btn in (btn_refresh, btn_toggle, btn_home, btn_ok):
+            action_row.addWidget(btn, 1)
+        bottom = QHBoxLayout()
+        bottom.setContentsMargins(0, 0, 0, 0)
+        bottom.setSpacing(8)
+        bottom.addWidget(self._option_frame(self._schemes), 5)
+        bottom.addWidget(self._option_frame(actions), 6)
+        root.addLayout(bottom)
         self._fill()
+        self._watch_canvas()
+        language_changed().connect(self._schedule_scope_counts)
         self._sync_info_height()
+
+    def _option_frame(self, widget):
+        frame = QFrame()
+        frame.setObjectName("kmzOptionFrame")
+        frame.setStyleSheet(
+            "QFrame#kmzOptionFrame { border: 1px solid #dee2e6; border-radius: 8px; background: #ffffff; }"
+        )
+        lay = QVBoxLayout(frame)
+        lay.setContentsMargins(8, 6, 8, 6)
+        lay.setSpacing(4)
+        lay.addWidget(widget)
+        return frame
+
+    def scope_mode(self):
+        data = self.comboScope.currentData()
+        return str(data or "all")
+
+    def legend_only(self):
+        return bool(self.chkLegend.isChecked())
+
+    def _schedule_scope_counts(self, *_args):
+        if self._count_pending:
+            return
+        self._count_pending = True
+        QTimer.singleShot(200, self._refresh_scope_counts)
+
+    def _refresh_scope_counts(self):
+        self._count_pending = False
+        if self._block:
+            return
+        labels = {"all": "全部", "visible": "当前可见", "polygon": "手动选择区域"}
+        counts = {
+            "all": self._count_mode("all"),
+            "visible": self._count_mode("visible"),
+            "polygon": self._count_mode("polygon"),
+        }
+        self.comboScope.blockSignals(True)
+        for index in range(self.comboScope.count()):
+            mode = str(self.comboScope.itemData(index) or "")
+            msgid = labels.get(mode, "")
+            self.comboScope.setItemText(index, "{0}({1})".format(tr(msgid), counts.get(mode, 0)))
+        self.comboScope.blockSignals(False)
+
+    def _count_mode(self, mode):
+        total = 0
+        only_legend = self.legend_only()
+        for layer_id, stored in self._checked_layer_counts():
+            layer = QgsProject.instance().mapLayer(layer_id) if layer_id else None
+            if only_legend and not legend_checked(layer):
+                continue
+            if mode == "all":
+                total += stored
+                continue
+            total += count_features_in_scope(layer, mode, self._scope_polygon, self._scope_crs)
+        return total
+
+    def _checked_layer_counts(self):
+        found = []
+
+        def walk(item):
+            for index in range(item.childCount()):
+                child = item.child(index)
+                if child.data(0, Qt.ItemDataRole.UserRole + 1) == "group":
+                    walk(child)
+                    continue
+                if child.checkState(0) != Qt.CheckState.Checked:
+                    continue
+                try:
+                    stored = int(child.data(0, Qt.ItemDataRole.UserRole + 5) or 0)
+                except (TypeError, ValueError):
+                    stored = 0
+                if stored < 0:
+                    stored = 0
+                found.append((child.data(0, Qt.ItemDataRole.UserRole + 2) or "", stored))
+
+        walk(self.tree.invisibleRootItem())
+        return found
+
+    def _watch_canvas(self):
+        if self._canvas_watched:
+            return
+        try:
+            from qgis.utils import iface
+
+            canvas = iface.mapCanvas() if iface is not None else None
+        except Exception:
+            return
+        if canvas is None:
+            return
+        try:
+            canvas.extentsChanged.connect(self._schedule_scope_counts)
+        except Exception:
+            return
+        self._canvas = canvas
+        self._canvas_watched = True
+        self.destroyed.connect(self._unwatch_canvas)
+
+    def _unwatch_canvas(self, *_args):
+        canvas = getattr(self, "_canvas", None)
+        if canvas is None:
+            return
+        try:
+            canvas.extentsChanged.disconnect(self._schedule_scope_counts)
+        except Exception:
+            return
+        self._canvas = None
+
+    def _scope_ready(self):
+        mode = self.scope_mode()
+        if mode == "polygon":
+            geom = self._scope_polygon
+            if geom is None or geom.isEmpty():
+                QMessageBox.warning(self, tr("导出 KMZ"), tr("请先在地图上画出范围。"))
+                return False
+        if mode == "visible" and canvas_scope() is None:
+            QMessageBox.warning(self, tr("导出 KMZ"), tr("当前地图上看不到范围。"))
+            return False
+        return True
+
+    def _on_scope(self, index):
+        mode = str(self.comboScope.itemData(index) or "all")
+        if mode == "polygon":
+            self._start_polygon()
+            return
+        self._clear_polygon()
+
+    def _set_scope_mode(self, mode, start_draw):
+        index = self.comboScope.findData(mode or "all")
+        self.comboScope.blockSignals(True)
+        self.comboScope.setCurrentIndex(0 if index < 0 else index)
+        self.comboScope.blockSignals(False)
+        if mode != "polygon":
+            self._clear_polygon()
+        elif start_draw:
+            self._start_polygon()
+
+    def _start_polygon(self):
+        try:
+            from qgis.utils import iface
+        except Exception:
+            iface = None
+        canvas = iface.mapCanvas() if iface is not None else None
+        if canvas is None:
+            QMessageBox.warning(self, tr("导出 KMZ"), tr("当前没有地图。"))
+            return
+        previous = canvas.mapTool()
+        if previous is self._scope_tool:
+            previous = self._prev_tool
+        self._drop_draw(restore=False)
+        tool = ExportPolygonTool(canvas)
+        self._scope_tool = tool
+        self._prev_tool = previous
+        tool.finished.connect(self._finish_polygon)
+        canvas.setMapTool(tool)
+        self._focus_canvas(canvas)
+        window = self.window()
+        if window is not None:
+            window.showMinimized()
+        main = iface.mainWindow() if iface is not None else None
+        if main is None:
+            return
+        self._raise_window(main)
+
+    def _finish_polygon(self, geom):
+        if self._scope_closing:
+            return
+        self._scope_closing = True
+        try:
+            self._scope_tool = None
+            if geom is not None and not geom.isEmpty():
+                self._scope_polygon = geom
+                self._scope_crs = self._canvas_crs()
+            else:
+                self._scope_polygon = None
+                self._scope_crs = None
+            self._restore_draw_tool()
+            self._restore_window()
+            self._schedule_scope_counts()
+        finally:
+            self._scope_closing = False
+
+    def _focus_canvas(self, canvas):
+        try:
+            canvas.setFocus()
+        except Exception:
+            return False
+        return True
+
+    def _raise_window(self, window):
+        try:
+            window.raise_()
+            window.activateWindow()
+        except Exception:
+            return False
+        return True
+
+    def _canvas_crs(self):
+        try:
+            from qgis.utils import iface
+
+            canvas = iface.mapCanvas() if iface is not None else None
+        except Exception:
+            return None
+        if canvas is None:
+            return None
+        try:
+            return canvas.mapSettings().destinationCrs()
+        except Exception:
+            return None
+
+    def _restore_draw_tool(self):
+        try:
+            from qgis.utils import iface
+
+            canvas = iface.mapCanvas() if iface is not None else None
+        except Exception:
+            return
+        if canvas is None:
+            return
+        current = canvas.mapTool()
+        if self._prev_tool is not None and current is not self._prev_tool:
+            canvas.setMapTool(self._prev_tool)
+        self._prev_tool = None
+
+    def _restore_window(self):
+        window = self.window()
+        if window is None:
+            return
+        window.showNormal()
+        window.raise_()
+        window.activateWindow()
+
+    def _clear_polygon(self):
+        self._drop_draw(restore=True)
+        self._scope_polygon = None
+        self._scope_crs = None
+        self._schedule_scope_counts()
+
+    def _drop_draw(self, restore):
+        tool = self._scope_tool
+        self._scope_tool = None
+        if tool is None:
+            return
+        self._scope_closing = True
+        try:
+            try:
+                from qgis.utils import iface
+
+                canvas = iface.mapCanvas() if iface is not None else None
+            except Exception:
+                canvas = None
+            if canvas is not None and canvas.mapTool() is tool:
+                if restore and self._prev_tool is not None:
+                    canvas.setMapTool(self._prev_tool)
+                else:
+                    unset = getattr(canvas, "unsetMapTool", None)
+                    if callable(unset):
+                        unset(tool)
+            self._prev_tool = None
+        finally:
+            self._scope_closing = False
+
+    def _refresh_layers(self):
+        snap = self._snapshot()
+        self._fill()
+        self._apply_config(snap, quiet=True, start_draw=False)
+
+    def _load_scheme(self, data):
+        self._apply_config(data, quiet=True, start_draw=True)
 
     def _settings(self):
         if not QSettings:
@@ -385,6 +687,7 @@ class KmzExportDialog(QWidget):
         self.resize(w, h)
 
     def _go_home(self):
+        self._clear_polygon()
         if self._on_home is not None:
             self._on_home()
 
@@ -576,11 +879,11 @@ class KmzExportDialog(QWidget):
             shown = spellings[0] if len(spellings) == 1 else " / ".join(spellings[:3])
             self.comboShared.addItem("{}（{}层）".format(shown, len(self._key_layers.get(key) or ())), key)
         self.comboShared.blockSignals(False)
-        self._restore_last()
         self._block = False
         self._refresh_marks()
         self._refresh_unconfigured()
         self.refresh_empty_group_tips()
+        self._schedule_scope_counts()
 
     def refresh_empty_group_tips(self):
         tip = tr(_EMPTY_GROUP_TIP)
@@ -662,6 +965,7 @@ class KmzExportDialog(QWidget):
             self._sync_parent(parent)
             parent = parent.parent()
         self._block = False
+        self._schedule_scope_counts()
 
     def _set_children(self, item, state):
         for i in range(item.childCount()):
@@ -917,11 +1221,13 @@ class KmzExportDialog(QWidget):
             "empty": bool(self.chkEmpty.isChecked()),
             "null_name": self.null_name(),
             "shared": self.comboShared.currentData() or "",
+            "scope": self.scope_mode(),
+            "legend_only": self.legend_only(),
             "layers": layers,
             "groups": groups,
         }
 
-    def _apply_config(self, data, quiet=False):
+    def _apply_config(self, data, quiet=False, start_draw=False):
         if not isinstance(data, dict) or not isinstance(data.get("layers"), list):
             if not quiet:
                 QMessageBox.warning(self, tr("导入配置"), tr("这个文件不是导出 KMZ 的配置。"))
@@ -935,6 +1241,10 @@ class KmzExportDialog(QWidget):
                 self.chkEmpty.setChecked(bool(data.get("empty")))
             if data.get("null_name"):
                 self.editNullName.setText(str(data.get("null_name")).strip() or "NULL")
+            if "scope" in data:
+                self._set_scope_mode(str(data.get("scope") or "all"), start_draw)
+            if "legend_only" in data:
+                self.chkLegend.setChecked(bool(data.get("legend_only")))
             pending = {}
             for rec in data.get("layers") or []:
                 if isinstance(rec, dict):
@@ -1015,6 +1325,7 @@ class KmzExportDialog(QWidget):
             self._refresh_unconfigured()
         finally:
             self._block = False
+            self._schedule_scope_counts()
         if quiet:
             return True
         if unmatched:
@@ -1081,6 +1392,8 @@ class KmzExportDialog(QWidget):
         self._apply_config(data, quiet=False)
 
     def _accept_export(self):
+        if not self._scope_ready():
+            return
         planned = self.plan()
         if not planned.get("layers") and not planned.get("checked_groups"):
             QMessageBox.warning(self, tr("导出 KMZ"), tr("请至少勾选一个图层或文件夹。"))
