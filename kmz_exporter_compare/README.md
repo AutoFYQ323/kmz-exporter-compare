@@ -3,7 +3,7 @@
 Export a QGIS layer tree to KMZ or KML, reuse icons and balloons from a reference KMZ, export with the fields of a reference KMZ, and compare folder counts, names, fields, and coordinates.
 
 - **QGIS:** 3.28 through 4.99 (Qt 5 and Qt 6)
-- **Version:** 1.0.8
+- **Version:** 1.0.9
 - **License:** GNU GPL v2 (see `LICENSE`)
 - **Data:** local project layers and files you choose. This plugin does not download data or sign in to a website.
 
