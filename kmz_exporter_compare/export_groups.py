@@ -47,3 +47,12 @@ def count_bare_folders(folders):
         else:
             total += 1 + nested
     return total
+
+
+def saved_empty_name(raw):
+    """The empty-name text saved in the settings or in a scheme.
+
+    Before 1.0.8 the box always held NULL, so a saved NULL means no text.
+    """
+    text = "" if raw is None else str(raw).strip()
+    return "" if text == "NULL" else text

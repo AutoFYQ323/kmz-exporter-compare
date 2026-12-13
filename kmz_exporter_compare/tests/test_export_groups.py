@@ -9,12 +9,20 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 from export_groups import (
     count_bare_folders,
     node_has_layer,
+    saved_empty_name,
     should_write_empty_group,
     tree_has_group,
 )
 
 
 class ExportGroupTests(unittest.TestCase):
+    def test_saved_empty_name(self):
+        self.assertEqual(saved_empty_name(None), "")
+        self.assertEqual(saved_empty_name(""), "")
+        self.assertEqual(saved_empty_name("NULL"), "")
+        self.assertEqual(saved_empty_name(" null "), "null")
+        self.assertEqual(saved_empty_name(" 无名 "), "无名")
+
     def test_empty_group_is_selectable_for_export(self):
         folder = {"type": "group", "name": "123", "children": []}
         self.assertFalse(node_has_layer(folder))

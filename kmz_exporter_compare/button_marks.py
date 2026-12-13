@@ -43,6 +43,7 @@ MARKS = {
     "hub_auto": ("auto", "#1976d2"),
     "hub_coords": ("compare", "#6a1b9a"),
     "hub_names": ("doc", "#455a64"),
+    "hub_refmap": ("field", "#00838f"),
 }
 
 TEXT_TO_MARK = {

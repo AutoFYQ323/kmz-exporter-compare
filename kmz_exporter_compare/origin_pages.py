@@ -479,7 +479,7 @@ def reset_saved_settings(host):
     if panel is not None:
         panel.chkSummary.setChecked(True)
         panel.chkEmpty.setChecked(True)
-        panel.editNullName.setText("NULL")
+        panel.editNullName.setText("")
     if getattr(host, "_tolerance", None) is not None:
         host._tolerance.setValue(_DEFAULT_TOLERANCE_M)
         host._compare_type.setCurrentIndex(1)
@@ -519,6 +519,7 @@ BUNDLE_PARTS = (
     ("all", "全部导出"),
     ("export", "导出 KMZ"),
     ("manual", "手动样式"),
+    ("refmap", "KMZ 字段匹配"),
     ("coords", "坐标对比"),
 )
 _BUNDLE_APP = "KMZExporterCompare"
@@ -526,6 +527,7 @@ _BUNDLE_NAMES = {
     "all": "全部配置.json",
     "export": "导出KMZ配置.json",
     "manual": "手动样式配置.json",
+    "refmap": "KMZ字段匹配配置.json",
     "auto": "自动样式配置.json",
     "coords": "坐标对比配置.json",
     "names": "图层对比配置.json",
@@ -544,6 +546,9 @@ def _bundle_section(host, part):
             "use_ref": bool(getattr(host, "_kmz_manual_use_ref", True)),
             "use_source_root": bool(getattr(host, "_kmz_manual_use_source_root", True)),
         }
+    if part == "refmap":
+        panel = getattr(host, "_refmap_panel", None)
+        return panel.bundle_data() if panel is not None and hasattr(panel, "bundle_data") else {}
     if part == "auto":
         return {
             "src": getattr(host, "_kmz_style_a", "") or "",
@@ -611,7 +616,7 @@ def apply_bundle_data(host, data):
         data = {"app": _BUNDLE_APP, "part": "export", "export": data}
     if data.get("app") != _BUNDLE_APP:
         return ""
-    known = ("export", "manual", "auto", "coords", "names")
+    known = ("export", "manual", "auto", "coords", "names", "refmap")
     keys = [key for key in known if isinstance(data.get(key), dict)]
     applied = []
     for key in keys:
@@ -631,6 +636,13 @@ def apply_bundle_data(host, data):
             _write("kmzManualUseRefStructure", "true" if host._kmz_manual_use_ref else "false")
             _write("kmzManualUseSourceRoot", "true" if host._kmz_manual_use_source_root else "false")
             applied.append("手动样式")
+        elif key == "refmap":
+            panel = getattr(host, "_refmap_panel", None)
+            ref = section.get("ref") or ""
+            if ref and os.path.isfile(ref) and hasattr(host, "_set_refmap"):
+                host._set_refmap(ref)
+            if panel is not None and panel.load_bundle(section):
+                applied.append("KMZ 字段匹配")
         elif key == "auto":
             _apply_path_pair(lambda which, path: _set_style(host, which, path), section.get("src") or "", section.get("ref") or "")
             applied.append("自动样式")
@@ -698,6 +710,7 @@ _SCHEME_FILES = {
     "all": "全部方案.json",
     "export": "导出KMZ方案.json",
     "manual": "手动样式方案.json",
+    "refmap": "KMZ字段匹配方案.json",
     "coords": "坐标对比方案.json",
 }
 
@@ -737,7 +750,7 @@ def _write_scheme_file(host, grouped, suggested):
 
 
 def export_all_schemes(host):
-    grouped, total = _scheme_groups({"export": None, "manual": None, "coords": None})
+    grouped, total = _scheme_groups({"export": None, "manual": None, "refmap": None, "coords": None})
     if total == 0:
         _msg(host, "导出", "当前没有可导出的方案。", warning=True)
         return
@@ -813,6 +826,10 @@ def _refresh_scheme_bars(host):
     bar = getattr(panel, "_schemes", None) if panel is not None else None
     if bar is not None:
         bar.reload()
+    panel = getattr(host, "_refmap_panel", None)
+    bar = getattr(panel, "_schemes", None) if panel is not None else None
+    if bar is not None:
+        bar.reload()
     bar = getattr(host, "_coord_schemes", None)
     if bar is not None:
         bar.reload()
@@ -838,7 +855,7 @@ def import_scheme_document(host, data):
     if not isinstance(grouped, dict):
         return False
     clean = {}
-    for library in ("export", "manual", "coords"):
+    for library in ("export", "manual", "coords", "refmap"):
         items = grouped.get(library)
         if isinstance(items, list) and items:
             clean[library] = items

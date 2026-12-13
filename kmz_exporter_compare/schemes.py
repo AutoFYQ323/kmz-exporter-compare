@@ -81,7 +81,7 @@ def import_schemes(grouped, overwrite):
     """Add scheme records. grouped is {library: [{name, data}, ...]}. Does not apply them."""
     added = 0
     for library, items in (grouped or {}).items():
-        if library not in ("export", "manual", "coords"):
+        if library not in ("export", "manual", "coords", "refmap"):
             continue
         for item in items or []:
             if not isinstance(item, dict):
@@ -99,7 +99,7 @@ def import_schemes(grouped, overwrite):
 
 
 def scheme_conflicts(grouped):
-    titles = {"export": "导出 KMZ", "manual": "手动样式", "coords": "坐标对比"}
+    titles = {"export": "导出 KMZ", "manual": "手动样式", "coords": "坐标对比", "refmap": "KMZ 字段匹配"}
     names = []
     for library, items in (grouped or {}).items():
         if library not in titles:

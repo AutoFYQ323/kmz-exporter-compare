@@ -10,6 +10,7 @@ from qgis.PyQt.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDialog,
+    QFileDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -186,6 +187,7 @@ _HUB_CARDS = (
     ("自动样式", "按文件夹名套参考样式"),
     ("坐标对比", "仅一侧，或同名移动"),
     ("图层对比", "数量与 Name、字段或点线面"),
+    ("KMZ 字段匹配", "参考字段与气球"),
 )
 
 
@@ -202,14 +204,15 @@ def _plugin_version():
 
 
 _PAGE_SIZE = {
-    "home": (220, 320),
+    "home": (240, 380),
     "export": (800, 700),
     "names": (640, 520),
     "auto": (560, 460),
     "manual": (560, 480),
     "coords": (800, 700),
+    "refmap": (860, 720),
 }
-_LAYOUT_ID = "15"
+_LAYOUT_ID = "16"
 
 
 def _page_size(key, raw):
@@ -493,6 +496,7 @@ class MainDialog(QDialog):
         self._build_names_page()
         self._build_auto_page()
         self._build_manual_page()
+        self._build_refmap_page()
         self._build_coords_page()
         self._load_settings()
         stamp_tree(self)
@@ -603,7 +607,7 @@ class MainDialog(QDialog):
         raw = store.value("size/" + key, "", type=str) or ""
         if layout_id != _LAYOUT_ID:
             store.setValue("layout", _LAYOUT_ID)
-            for name in ("export", "names", "auto", "manual", "coords", "manualMatch"):
+            for name in ("export", "names", "auto", "manual", "coords", "manualMatch", "refmap"):
                 store.remove("size/" + name)
             if key != "home":
                 raw = ""
@@ -627,10 +631,14 @@ class MainDialog(QDialog):
             ("auto", "自动样式", "按文件夹名套参考样式", "hub_auto"),
             ("coords", "坐标对比", "仅一侧，或同名移动", "hub_coords"),
             ("names", "图层对比", "数量与 Name、字段或点线面", "hub_names"),
+            ("refmap", "KMZ 字段匹配", "参考字段与气球", "hub_refmap"),
         )
         for key, title, desc, hub_mark in cards:
             button = _HubButton(title, desc, hub_mark)
-            button.clicked.connect(lambda page=key: self.open_page(page))
+            if key == "refmap":
+                button.clicked.connect(self._open_refmap)
+            else:
+                button.clicked.connect(lambda page=key: self.open_page(page))
             layout.addWidget(button, 1)
         self._apply_home_mins()
         self._add_page("home", page)
@@ -667,6 +675,47 @@ class MainDialog(QDialog):
     def _build_manual_page(self):
         from .origin_pages import build_manual_page
         self._add_page("manual", build_manual_page(self))
+
+    def _build_refmap_page(self):
+        from .ref_field_match import build_refmap_page
+        self._add_page("refmap", build_refmap_page(self))
+        store = _settings()
+        saved = store.value("refmapPath", "", type=str) or ""
+        store.endGroup()
+        if saved:
+            self._set_refmap(saved)
+            panel = getattr(self, "_refmap_panel", None)
+            if panel is not None and getattr(self, "_refmap_path", ""):
+                panel._set_reference(self._refmap_path, restore=True)
+
+    def _open_refmap(self):
+        start = os.path.dirname(self._refmap_path) if getattr(self, "_refmap_path", "") else ""
+        path, _selected = QFileDialog.getOpenFileName(
+            self, tr("选择参考 KMZ/KML"), start, "KMZ/KML (*.kmz *.kml)"
+        )
+        if not path:
+            return
+        self._set_refmap(path)
+        if getattr(self, "_refmap_path", "") == path:
+            self.open_page("refmap")
+            panel = getattr(self, "_refmap_panel", None)
+            if panel is not None:
+                panel._set_reference(path, restore=True)
+
+    def _set_refmap(self, path):
+        path = (path or "").strip()
+        if not path or not os.path.isfile(path):
+            return
+        if not path.lower().endswith((".kmz", ".kml")):
+            return
+        self._refmap_path = path
+        store = _settings()
+        store.setValue("refmapPath", path)
+        store.endGroup()
+        label = getattr(self, "_refmap_label", None)
+        if label is not None:
+            label.setText(path)
+            label.setToolTip(path)
 
     def _build_coords_page(self):
         from .origin_pages import build_coords_page
@@ -758,6 +807,7 @@ class MainDialog(QDialog):
             "all": self.act_export_icon.icon(),
             "export": mark_icon("hub_export", 16),
             "manual": mark_icon("hub_manual", 16),
+            "refmap": mark_icon("hub_refmap", 16),
             "coords": mark_icon("hub_coords", 16),
         }
         for key, title in BUNDLE_PARTS:
@@ -775,7 +825,7 @@ class MainDialog(QDialog):
         if key == "all":
             export_all_schemes(self)
             return
-        if key in ("export", "manual", "coords"):
+        if key in ("export", "manual", "refmap", "coords"):
             show_scheme_picker(self, key, anchor)
 
     def _import_bundle(self):

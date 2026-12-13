@@ -17,6 +17,7 @@ from .button_marks import decorate_button, stacked_button, styled_button
 from .export_scope import ExportPolygonTool, canvas_scope, count_features_in_scope, legend_checked
 from .i18n import language_changed, tr
 from .schemes import SchemeBar
+from .export_groups import saved_empty_name
 
 from .engine import (
     _export_vector_tree,
@@ -268,6 +269,11 @@ class KmzExportDialog(QWidget):
         self.tree.setStyleSheet(
             "QTreeWidget { color: #263238; background: #ffffff; }"
             "QTreeWidget::item { min-height: 32px; color: #263238; }"
+            # Light selection colours: the row keeps its dark text and stays readable.
+            "QTreeWidget::item:selected { background: #cfe3f7; color: #17324d; }"
+            "QTreeWidget::item:selected:active { background: #cfe3f7; color: #17324d; }"
+            "QTreeWidget::item:selected:!active { background: #e4eef8; color: #17324d; }"
+            "QTreeWidget::item:hover { background: #f1f6fb; }"
             "QHeaderView::section { color: #263238; background: #eeeeee; font-weight: bold; }"
             "QComboBox { min-width: 0px; padding: 2px 6px; min-height: 24px; color: #263238; background: #ffffff; }"
         )
@@ -326,10 +332,10 @@ class KmzExportDialog(QWidget):
         self.chkSummary.setToolTip("字段总会写入 KMZ。勾选后，说明里再放一张字段表，供 Google Earth 左侧列表使用。")
         self.chkEmpty = QCheckBox("导出空图层")
         self.chkEmpty.setToolTip("勾选：没有要素的图层也写成空文件夹。不勾选：跳过这些图层。")
-        self.editNullName = QLineEdit("NULL")
+        self.editNullName = QLineEdit("")
         self.editNullName.setMinimumWidth(48)
         self.editNullName.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self.editNullName.setToolTip("没有显示字段，或这个字段的值为空时，要素名称写成这里的文字。")
+        self.editNullName.setToolTip("没有显示字段，或这个字段的值为空时，要素名称写成这里的文字。留空则不改名称。")
         self._load_options()
         self.comboShared.currentIndexChanged.connect(self._apply_shared_field)
         null_name = QLabel("空名称")
@@ -364,6 +370,7 @@ class KmzExportDialog(QWidget):
         btn_toggle = stacked_button("全选/全不选", "toggle", self)
         btn_home = stacked_button("返回主页面", "home", self)
         btn_ok = stacked_button("导出KMZ", "export_kmz", self, accent="#0d47a1")
+        self.btn_ok = btn_ok
         btn_refresh.clicked.connect(self._refresh_layers)
         btn_toggle.clicked.connect(self._toggle_all)
         btn_home.clicked.connect(self._go_home)
@@ -709,23 +716,22 @@ class KmzExportDialog(QWidget):
 
     def _load_options(self):
         summary, empty = True, True
-        null_name = "NULL"
+        null_name = ""
         s = self._settings()
         if s is not None:
             raw = s.value("kmzExportShowSummary", True)
             raw_empty = s.value("kmzExportIncludeEmpty", True)
-            raw_null = s.value("kmzExportNullName", "NULL")
+            raw_null = s.value("kmzExportNullName", "")
             s.endGroup()
             summary = self._as_bool(raw, True)
             empty = self._as_bool(raw_empty, True)
-            null_name = "NULL" if raw_null is None else str(raw_null)
+            null_name = saved_empty_name(raw_null)
         self.chkSummary.setChecked(summary)
         self.chkEmpty.setChecked(empty)
-        self.editNullName.setText(null_name.strip() or "NULL")
+        self.editNullName.setText(null_name)
 
     def null_name(self):
-        text = self.editNullName.text().strip()
-        return text or "NULL"
+        return self.editNullName.text().strip()
 
     @staticmethod
     def _as_bool(raw, default):
@@ -776,7 +782,6 @@ class KmzExportDialog(QWidget):
                 name_edit = QLineEdit(legend)
                 self.tree.setItemWidget(node, 3, name_edit)
                 if item.get("type") == "group":
-                    node.setFlags(node.flags() | Qt.ItemFlag.ItemIsAutoTristate)
                     node.setData(0, Qt.ItemDataRole.UserRole + 1, "group")
                     count = add(node, item.get("children") or [])
                     node.setExpanded(True)
@@ -958,12 +963,8 @@ class KmzExportDialog(QWidget):
             return
         self._block = True
         state = item.checkState(0)
-        if item.childCount():
+        if item.childCount() and state in (Qt.CheckState.Checked, Qt.CheckState.Unchecked):
             self._set_children(item, state)
-        parent = item.parent()
-        while parent is not None:
-            self._sync_parent(parent)
-            parent = parent.parent()
         self._block = False
         self._schedule_scope_counts()
 
@@ -975,21 +976,13 @@ class KmzExportDialog(QWidget):
                 self._set_children(child, state)
 
     def _sync_parent(self, item):
-        total = item.childCount()
-        checked = 0
-        partial = False
-        for i in range(total):
-            state = item.child(i).checkState(0)
-            if state == Qt.CheckState.Checked:
-                checked += 1
-            elif state == Qt.CheckState.PartiallyChecked:
-                partial = True
-        if partial or (0 < checked < total):
-            item.setCheckState(0, Qt.CheckState.PartiallyChecked)
-        elif checked == 0:
-            item.setCheckState(0, Qt.CheckState.Unchecked)
-        else:
-            item.setCheckState(0, Qt.CheckState.Checked)
+        """Folders are only ticked or not, never half ticked: ticked when any child is."""
+        any_checked = False
+        for i in range(item.childCount()):
+            if item.child(i).checkState(0) == Qt.CheckState.Checked:
+                any_checked = True
+                break
+        item.setCheckState(0, Qt.CheckState.Checked if any_checked else Qt.CheckState.Unchecked)
 
     def _set_all(self, state):
         self._block = True
@@ -1239,8 +1232,8 @@ class KmzExportDialog(QWidget):
                 self.chkSummary.setChecked(bool(data.get("summary")))
             if "empty" in data:
                 self.chkEmpty.setChecked(bool(data.get("empty")))
-            if data.get("null_name"):
-                self.editNullName.setText(str(data.get("null_name")).strip() or "NULL")
+            if "null_name" in data:
+                self.editNullName.setText(saved_empty_name(data.get("null_name")))
             if "scope" in data:
                 self._set_scope_mode(str(data.get("scope") or "all"), start_draw)
             if "legend_only" in data:

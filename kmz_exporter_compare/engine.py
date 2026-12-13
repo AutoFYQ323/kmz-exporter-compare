@@ -2332,7 +2332,7 @@ def _write_kml_package(output_path, kml_bytes, extra_bytes=None, extra_paths=Non
                 zf.write(src, name)
 
 
-def export_project_kmz(output_path, show_summary, include_empty=False, on_progress=None, name_field="Name", selection=None, empty_name="NULL", scope_mode="all", scope_polygon=None, scope_crs=None, legend_only=False):
+def export_project_kmz(output_path, show_summary, include_empty=False, on_progress=None, name_field="Name", selection=None, empty_name="", scope_mode="all", scope_polygon=None, scope_crs=None, legend_only=False):
     """按图层树导出 KMZ。样式取地图上的单一符号、分类、分级。
     selection 为 None 时导出全部图层。否则只导出 selection['layers'] 里勾选的图层，
     文件夹名和要素名称字段按里面的填写。"""
@@ -2351,7 +2351,7 @@ def export_project_kmz(output_path, show_summary, include_empty=False, on_progre
         return False, tr("当前工程里没有可导出的矢量图层。")
 
     token = (name_field or "Name").strip() or "Name"
-    blank_name = (empty_name or "NULL").strip() or "NULL"
+    blank_name = (empty_name or "").strip()
     chosen = None if selection is None else (selection.get("layers") or {})
     group_names = {} if selection is None else (selection.get("groups") or {})
     if selection is None:
@@ -2500,7 +2500,7 @@ def export_project_kmz(output_path, show_summary, include_empty=False, on_progre
                             name_text = _kmz_value_text(feature.attribute(name_attr)).strip()
                         except Exception:
                             name_text = ""
-                    if not name_text:
+                    if not name_text and blank_name:
                         name_text = blank_name
                     pm = _kmz_placemark(
                         feature, geom, geomtype, style_id, name_text, show_summary, columns, schema_id
@@ -2574,7 +2574,10 @@ def export_project_kmz(output_path, show_summary, include_empty=False, on_progre
         if len(bad_split) > 12:
             lines.append(tr("等 {0} 个").format(len(bad_split)))
     if missing_name:
-        lines.append(tr("这些图层没有可用的显示字段，要素名称写成 {0}：").format(blank_name))
+        if blank_name:
+            lines.append(tr("这些图层没有可用的显示字段，要素名称写成 {0}：").format(blank_name))
+        else:
+            lines.append(tr("这些图层没有可用的显示字段，要素名称留空："))
         lines.extend(missing_name[:12])
         if len(missing_name) > 12:
             lines.append(tr("等 {0} 个").format(len(missing_name)))
