@@ -60,6 +60,14 @@ DE = dict(DATA_DE)
 JA = dict(DATA_JA)
 KO = dict(DATA_KO)
 
+try:
+    from .catalog_round import apply as _apply_round
+except ImportError:
+    _apply_round = None
+
+if _apply_round is not None:
+    _apply_round(EN, ES, FR, AR, IT, DE, JA, KO)
+
 _TABLES = {
     LANG_EN: EN,
     LANG_ES: ES,

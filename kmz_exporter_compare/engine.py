@@ -18,6 +18,7 @@ from qgis.PyQt.QtCore import QDate, QDateTime, QPointF, QSize, Qt, QTime
 from qgis.PyQt.QtGui import QColor
 from qgis.PyQt.QtWidgets import QComboBox
 from .export_groups import count_bare_folders, should_write_empty_group, tree_has_group
+from .fid_choice import apply_fid_columns
 from .export_scope import (
     feature_in_layer_scope,
     iter_layer_features,
@@ -37,6 +38,7 @@ from qgis.core import (
     QgsMapSettings,
     QgsProject,
     QgsRenderContext,
+    QgsRuleBasedLabeling,
     QgsVectorFileWriter,
     QgsVectorLayer,
     QgsWkbTypes,
@@ -44,6 +46,8 @@ from qgis.core import (
 )
 
 SETTINGS_KEY = "ITTP"
+# Display name taken from the layer's own QGIS labeling, not from one attribute.
+KMZ_LABEL_TOKEN = "__label__"  # nosec B105
 KML_NS = "{http://www.opengis.net/kml/2.2}"
 KML_NS_ALT = "{http://earth.google.com/kml/2.0}"
 ET.register_namespace("", "http://www.opengis.net/kml/2.2")
@@ -158,11 +162,12 @@ def _kmz_get_all_folder_names(path):
 
 
 def _kml_has_geometry(placemark):
-    for tag in ("Point", "LineString", "Polygon", "MultiGeometry", "MultiTrack", "Track"):
-        for uri in (KML_NS, KML_NS_ALT, ""):
-            pre = uri if uri else ""
-            if placemark.find(".//{}".format(pre + tag)) is not None:
-                return True
+    if placemark is None:
+        return False
+    geom_tags = {"Point", "LineString", "Polygon", "MultiGeometry", "MultiTrack", "Track"}
+    for el in placemark.iter():
+        if _kml_local_tag(el) in geom_tags:
+            return True
     return False
 
 
@@ -1499,6 +1504,197 @@ def _kmz_attr_text(feature, field_name):
         return ""
 
 
+def _kmz_is_null(value):
+    try:
+        return value == NULL
+    except Exception:
+        return False
+
+
+def _kmz_expr_true(layer, feature, expression):
+    text = (expression or "").strip()
+    if not text:
+        return True
+    try:
+        expr = QgsExpression(text)
+        context = QgsExpressionContext()
+        context.appendScopes(QgsExpressionContextUtils.globalProjectLayerScopes(layer))
+        context.setFeature(feature)
+        expr.prepare(context)
+        value = expr.evaluate(context)
+    except Exception:
+        return False
+    if value is None or _kmz_is_null(value):
+        return False
+    if isinstance(value, str):
+        return value.strip().lower() not in ("", "0", "false", "f", "no")
+    return bool(value)
+
+
+def _kmz_expr_text(layer, feature, expression):
+    text = (expression or "").strip()
+    if not text:
+        return ""
+    try:
+        expr = expression if isinstance(expression, QgsExpression) else QgsExpression(text)
+        context = QgsExpressionContext()
+        context.appendScopes(QgsExpressionContextUtils.globalProjectLayerScopes(layer))
+        context.setFeature(feature)
+        expr.prepare(context)
+        value = expr.evaluate(context)
+    except Exception:
+        return ""
+    if value is None or _kmz_is_null(value):
+        return ""
+    return _kmz_value_text(value).strip()
+
+
+def _kmz_pal_text(settings, layer, feature):
+    """One labeling rule: a field, or the label expression."""
+    if settings is None:
+        return ""
+    try:
+        if bool(getattr(settings, "isExpression", False)):
+            label = settings.getLabelExpression()
+            if label is None:
+                return ""
+            body = label.expression() if hasattr(label, "expression") else str(label)
+            return _kmz_expr_text(layer, feature, body)
+        name = (getattr(settings, "fieldName", "") or "").strip()
+        if not name:
+            return ""
+        return _kmz_attr_text(feature, name).strip()
+    except Exception:
+        return ""
+
+
+def _kmz_rule_level(rules, layer, feature):
+    """Labels from one level of rule-based labeling. Else rules run only when nothing else matches."""
+    lines = []
+    matched = False
+    elses = []
+    for rule in rules or []:
+        try:
+            active = bool(rule.active())
+        except Exception:
+            active = False
+        if not active:
+            continue
+        try:
+            is_else = bool(rule.isElse())
+        except Exception:
+            is_else = False
+        if is_else:
+            elses.append(rule)
+            continue
+        filt = ""
+        try:
+            filt = (rule.filterExpression() or "").strip()
+        except Exception:
+            filt = ""
+        if filt and not _kmz_expr_true(layer, feature, filt):
+            continue
+        matched = True
+        lines.extend(_kmz_rule_body(rule, layer, feature))
+    if not matched:
+        for rule in elses:
+            lines.extend(_kmz_rule_body(rule, layer, feature))
+    return lines
+
+
+def _kmz_rule_body(rule, layer, feature):
+    lines = []
+    try:
+        text = _kmz_pal_text(rule.settings(), layer, feature)
+    except Exception:
+        text = ""
+    if text:
+        lines.append(text)
+    try:
+        children = list(rule.children())
+    except Exception:
+        children = []
+    lines.extend(_kmz_rule_level(children, layer, feature))
+    return lines
+
+
+def _kmz_pal_configured(settings):
+    if settings is None:
+        return False
+    try:
+        if bool(getattr(settings, "isExpression", False)):
+            label = settings.getLabelExpression()
+            body = label.expression() if label is not None and hasattr(label, "expression") else ""
+            return bool((body or "").strip())
+        return bool((getattr(settings, "fieldName", "") or "").strip())
+    except Exception:
+        return False
+
+
+def _kmz_rule_configured(rule):
+    try:
+        if rule is None or not rule.active():
+            return False
+    except Exception:
+        return False
+    try:
+        configured = _kmz_pal_configured(rule.settings())
+    except Exception:
+        configured = False
+    if configured:
+        return True
+    try:
+        return any(_kmz_rule_configured(child) for child in rule.children())
+    except Exception:
+        return False
+
+
+def layer_label_configured(layer):
+    """True when the layer draws labels from a field, an expression, or an active rule."""
+    try:
+        if layer is None or not layer.labelsEnabled():
+            return False
+        labeling = layer.labeling()
+    except Exception:
+        return False
+    if labeling is None:
+        return False
+    try:
+        if isinstance(labeling, QgsRuleBasedLabeling):
+            root = labeling.rootRule()
+            children = list(root.children()) if root is not None else []
+            return any(_kmz_rule_configured(rule) for rule in children)
+    except Exception:
+        return False
+    try:
+        return _kmz_pal_configured(labeling.settings())
+    except Exception:
+        return False
+
+
+def _kmz_label_text(layer, feature):
+    """The text QGIS draws for this feature. Empty when labeling is off or nothing matches."""
+    try:
+        if layer is None or not layer.labelsEnabled():
+            return ""
+        labeling = layer.labeling()
+    except Exception:
+        return ""
+    if labeling is None:
+        return ""
+    try:
+        if isinstance(labeling, QgsRuleBasedLabeling):
+            root = labeling.rootRule()
+            children = list(root.children()) if root is not None else []
+            return "\n".join(_kmz_rule_level(children, layer, feature)).strip()
+    except Exception:
+        return ""
+    try:
+        return _kmz_pal_text(labeling.settings(), layer, feature).strip()
+    except Exception:
+        return ""
+
+
 def _kmz_layer_classified(layer):
     """图层符号化是分类或分级时，才允许按 QGIS 分类拆子文件夹。"""
     if layer is None:
@@ -1552,6 +1748,19 @@ def _kmz_export_columns(layer, field_specs):
         used.add(key)
         columns.append((src, export))
     return columns
+
+
+def _kmz_apply_fid_column(layer, columns, enabled, mode):
+    existing = ""
+    try:
+        for field in layer.fields():
+            name = (field.name() or "").strip()
+            if name.casefold() == "fid":
+                existing = name
+                break
+    except Exception:
+        existing = ""
+    return apply_fid_columns(columns, existing, enabled, mode)
 
 
 def _kmz_add_schema(ctx, columns):
@@ -2230,7 +2439,14 @@ def _kmz_placemark(feature, geom, geomtype, style_id, name_text, show_summary, c
             columns = []
     pairs = []
     for src, export in columns:
-        pairs.append((export, _kmz_attr_text(feature, src)))
+        if src == "__fid__":
+            try:
+                text = str(int(feature.id()))
+            except Exception:
+                text = str(feature.id())
+        else:
+            text = _kmz_attr_text(feature, src)
+        pairs.append((export, text))
     if pairs:
         data = _kmz_sub(pm, "ExtendedData")
         if schema_id:
@@ -2358,6 +2574,9 @@ def export_project_kmz(output_path, show_summary, include_empty=False, on_progre
         group_checked = None
     else:
         group_checked = set(selection.get("checked_groups") or [])
+    other_bucket = True if selection is None else bool(selection.get("other_bucket", True))
+    fid_layers = set(selection.get("fid_layers") or []) if isinstance(selection, dict) else set()
+    fid_mode = (selection.get("fid_mode") or "id") if isinstance(selection, dict) else "id"
     tmpdir = tempfile.mkdtemp(prefix="ittp_kmz_")
     ctx = {"n": 0, "styles": [], "icons": [], "tmpdir": tmpdir, "schemas": [], "schema_n": 0}
     skipped = []
@@ -2366,6 +2585,9 @@ def export_project_kmz(output_path, show_summary, include_empty=False, on_progre
     unsplit_note = []
     bad_split = []
     feature_count = 0
+    source_features = 0
+    skipped_empty = 0
+    skipped_bucket = 0
     layer_count = 0
     exported_layers = 0
     bare_folders = {"n": 0}
@@ -2373,7 +2595,7 @@ def export_project_kmz(output_path, show_summary, include_empty=False, on_progre
     canceled = {"stop": False}
 
     def convert(items):
-        nonlocal feature_count, layer_count, exported_layers
+        nonlocal feature_count, layer_count, exported_layers, source_features, skipped_empty, skipped_bucket
         if canceled["stop"]:
             return []
         folders = []
@@ -2392,6 +2614,8 @@ def export_project_kmz(output_path, show_summary, include_empty=False, on_progre
             layer_token = token
             field_specs = None
             split_mode = ""
+            spec = None
+            layer_id = ""
             if chosen is not None:
                 layer_id = ""
                 try:
@@ -2440,7 +2664,9 @@ def export_project_kmz(output_path, show_summary, include_empty=False, on_progre
             ):
                 skipped.append(tr("{0}（没有可用的点线面）").format(legend))
                 continue
-            if layer_token:
+            if layer_token == KMZ_LABEL_TOKEN:
+                name_attr = KMZ_LABEL_TOKEN
+            elif layer_token:
                 name_attr = _kmz_match_name_field(layer, layer_token)
             else:
                 name_attr = None
@@ -2470,6 +2696,17 @@ def export_project_kmz(output_path, show_summary, include_empty=False, on_progre
                     bad_split.append(legend)
                     split_mode = ""
             columns = _kmz_export_columns(layer, field_specs)
+            allowed = None
+            name_map = {}
+            if isinstance(spec, dict):
+                raw_buckets = spec.get("buckets")
+                if isinstance(raw_buckets, list):
+                    allowed = {str(item) for item in raw_buckets}
+                name_map = spec.get("bucket_names") or {}
+                bucket_fields = spec.get("bucket_fields") or {}
+            else:
+                bucket_fields = {}
+            columns = _kmz_apply_fid_column(layer, columns, layer_id in fid_layers, fid_mode)
             schema_id = _kmz_add_schema(ctx, columns) if columns else None
             scope_state = layer_scope_state(layer, scope_mode, scope_polygon, scope_crs)
             rows = []
@@ -2477,15 +2714,27 @@ def export_project_kmz(output_path, show_summary, include_empty=False, on_progre
                 for feature in iter_layer_features(layer, scope_state):
                     if not feature_in_layer_scope(feature, scope_state):
                         continue
+                    source_features += 1
                     try:
                         geom = QgsGeometry(feature.geometry())
                     except Exception:
                         geom = None
                     if geom is None or geom.isNull() or geom.isEmpty():
+                        skipped_empty += 1
                         continue
                     geom = transformed_geometry(geom, transform)
                     if geom is None:
                         continue
+                    bucket_label = _kmz_feature_bucket(state, feature, split_mode) if split_mode else None
+                    if split_mode:
+                        if not bucket_label:
+                            bucket_label = "其他"
+                        if bucket_label == "其他" and not other_bucket:
+                            skipped_bucket += 1
+                            continue
+                        if allowed is not None and bucket_label not in allowed:
+                            skipped_bucket += 1
+                            continue
                     try:
                         style_id = _kmz_style_for_feature(ctx, state, feature)
                     except Exception:
@@ -2495,9 +2744,20 @@ def export_project_kmz(output_path, show_summary, include_empty=False, on_progre
                             state["fallback_id"] = _kmz_fallback_style(ctx, geomtype)
                         style_id = state.get("fallback_id")
                     name_text = ""
-                    if name_attr:
+                    active_name = name_attr
+                    if split_mode and isinstance(bucket_fields, dict) and bucket_label in bucket_fields:
+                        picked = str(bucket_fields.get(bucket_label) or "").strip()
+                        if picked == KMZ_LABEL_TOKEN:
+                            active_name = KMZ_LABEL_TOKEN
+                        elif picked:
+                            active_name = _kmz_match_name_field(layer, picked)
+                        else:
+                            active_name = None
+                    if active_name == KMZ_LABEL_TOKEN:
+                        name_text = _kmz_label_text(layer, feature).strip()
+                    elif active_name:
                         try:
-                            name_text = _kmz_value_text(feature.attribute(name_attr)).strip()
+                            name_text = _kmz_value_text(feature.attribute(active_name)).strip()
                         except Exception:
                             name_text = ""
                     if not name_text and blank_name:
@@ -2506,12 +2766,20 @@ def export_project_kmz(output_path, show_summary, include_empty=False, on_progre
                         feature, geom, geomtype, style_id, name_text, show_summary, columns, schema_id
                     )
                     if pm is not None:
-                        rows.append((_kmz_feature_bucket(state, feature, split_mode), pm))
+                        rows.append((bucket_label if split_mode else None, pm))
             feature_count += len(rows)
             if rows or include_empty:
                 exported_layers += 1
                 if rows and split_mode:
-                    folders.append(_kmz_pack_buckets(legend, rows, _kmz_bucket_order(state, split_mode)))
+                    packed = _kmz_pack_buckets(legend, rows, _kmz_bucket_order(state, split_mode))
+                    if name_map and isinstance(packed, tuple) and packed[0] == "group":
+                        kind, group_name, children = packed
+                        children = [
+                            (child_kind, name_map.get(child_name, child_name), payload)
+                            for child_kind, child_name, payload in children
+                        ]
+                        packed = (kind, group_name, children)
+                    folders.append(packed)
                     if split_mode == "qgis" and state.get("kind") not in ("categorized", "graduated", "single"):
                         unsplit_note.append(legend)
                 else:
@@ -2557,10 +2825,17 @@ def export_project_kmz(output_path, show_summary, include_empty=False, on_progre
 
     lines = [
         tr("已导出 {0} 个图层，共 {1} 个要素。").format(exported_layers, feature_count),
+        tr("QGIS 要素 {0}，写出 {1}。").format(source_features, feature_count),
         tr("要素名称按每个图层填写的字段，不区分大小写。") if chosen is not None
         else tr("要素名称字段：{0}（不区分大小写）").format(token),
         output_path,
     ]
+    if source_features != feature_count:
+        lines.append(tr("数量不一致。"))
+    if skipped_empty:
+        lines.append(tr("空几何未写出：{0}。").format(skipped_empty))
+    if skipped_bucket:
+        lines.append(tr("未写入已勾选分类的要素：{0}。").format(skipped_bucket))
     if bare_folders["n"]:
         lines.insert(1, tr("已写出 {0} 个空文件夹。").format(bare_folders["n"]))
     if unsplit_note:

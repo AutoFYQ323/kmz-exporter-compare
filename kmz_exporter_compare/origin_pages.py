@@ -908,16 +908,73 @@ def build_export_page(host):
         on_home=lambda: host.open_page("home"),
         on_export=lambda panel: run_export(host, panel),
     )
+    dialog._main = host
     host._export_panel = dialog
     layout.addWidget(dialog, 1)
     return page
 
 
+def _partial_splits(dialog):
+    count = 0
+
+    def walk(item):
+        nonlocal count
+        for index in range(item.childCount()):
+            child = item.child(index)
+            kind = child.data(0, Qt.ItemDataRole.UserRole + 1)
+            if kind == "group":
+                walk(child)
+                continue
+            if kind != "layer":
+                continue
+            buckets = [
+                child.child(i) for i in range(child.childCount())
+                if child.child(i).data(0, Qt.ItemDataRole.UserRole + 1) == "bucket"
+            ]
+            if buckets and any(bucket.checkState(0) != Qt.CheckState.Checked for bucket in buckets):
+                if any(bucket.checkState(0) == Qt.CheckState.Checked for bucket in buckets):
+                    count += 1
+
+    walk(dialog.tree.invisibleRootItem())
+    return count
+
+
 def run_export(host, dialog):
+    from .prefs import pref
+
     selection = dialog.plan()
     if not selection.get("layers") and not selection.get("checked_groups"):
         _msg(host, "导出 KMZ", "请至少勾选一个图层或文件夹。", warning=True)
         return
+    if pref("export.warn_partial", True):
+        partial = _partial_splits(dialog)
+        if partial:
+            answer = QMessageBox.question(
+                host, tr("导出 KMZ"),
+                tr("有 {0} 个图层的分类没有全部勾选，是否继续？").format(partial),
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+    if pref("export.warn_label", True):
+        missing_labels = dialog.layers_missing_labels()
+    else:
+        missing_labels = []
+    if missing_labels:
+        answer = QMessageBox.question(
+            host, tr("导出 KMZ"),
+            tr("这些图层选了基于标注，但还没有配置标注：{0}。是否继续？").replace(
+                "{0}", "、".join(missing_labels)
+            ),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+    selection["other_bucket"] = bool(pref("export.other_bucket", True))
+    selection["fid_layers"] = sorted(dialog.fid.exported_ids())
+    selection["fid_mode"] = "field"
     total = max(len(selection.get("layers") or {}), 1)
     progress = QProgressDialog(tr("正在导出 KMZ..."), tr("取消"), 0, total, host)
     progress.setWindowTitle(tr("导出 KMZ"))
@@ -956,7 +1013,8 @@ def run_export(host, dialog):
         progress.close()
     if canceled["stop"]:
         ok, message = False, tr("已取消导出。文件可能不完整。")
-    _msg(host, "导出 KMZ" if ok else "导出 KMZ 失败", message, warning=not ok)
+    warn = (not ok) or ("数量不一致" in (message or "") and pref("export.count_popup", True))
+    _msg(host, "导出 KMZ" if ok else "导出 KMZ 失败", message, warning=warn)
 
 
 def build_names_page(host):
@@ -1017,7 +1075,8 @@ def _set_compare_kmz(host, path, remember=True):
     host._kmz_path = path
     host.lblKmzPath.setText(path)
     host.lblKmzPath.setToolTip(path)
-    if remember:
+    from .prefs import pref
+    if remember and pref("names.remember_path", True):
         _write("kmzPath", path)
 
 
@@ -1166,6 +1225,16 @@ def run_auto(host):
     out_path = _pick_kmz_or_kml(host, tr("导出输出图层"))
     if not out_path:
         return
+    from .prefs import pref
+    if os.path.exists(out_path) and pref("auto.confirm_overwrite", True):
+        answer = QMessageBox.question(
+            host, tr("自动样式"),
+            tr("输出文件已存在，是否覆盖？"),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
     QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
     try:
         result_lines, icon_by_folder, folder_names = _kmz_style_replace(
@@ -1806,6 +1875,16 @@ def _clear_all_coord_pairs(host):
     if not getattr(host, "_coord_pairs", None):
         _msg(host, "坐标对比", "没有配对。", warning=True)
         return
+    from .prefs import pref
+    if pref("coords.confirm_clear", True):
+        answer = QMessageBox.question(
+            host, tr("坐标对比"),
+            tr("要清空已经配好的图层吗？"),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
     host._coord_pairs = {}
     _fill_coord_list(host, "file")
     _fill_coord_list(host, "qgis")

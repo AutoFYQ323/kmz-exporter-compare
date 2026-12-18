@@ -7,12 +7,13 @@ from qgis.PyQt.QtGui import QBrush, QColor, QFont, QPainter, QPixmap
 from qgis.PyQt.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame, QGridLayout, QHBoxLayout,
     QHeaderView, QLabel, QLineEdit, QMessageBox, QPushButton, QScrollArea,
-    QSizePolicy, QTableWidget, QTableWidgetItem, QTreeWidget, QTreeWidgetItem,
+    QSizePolicy, QTableWidget, QTableWidgetItem, QToolButton, QTreeWidget, QTreeWidgetItem,
     QVBoxLayout, QWidget,
 )
 from qgis.core import QgsProject, QgsSymbolLayerUtils, QgsVectorLayer
 
 from .qtutil import header_mode, run_dialog
+from .wheelbox import NoWheelComboBox
 from .button_marks import decorate_button, stacked_button, styled_button
 from .export_scope import ExportPolygonTool, canvas_scope, count_features_in_scope, legend_checked
 from .i18n import language_changed, tr
@@ -24,6 +25,8 @@ from .engine import (
     _kmz_feature_count,
     _kmz_layer_classified,
     _kmz_field_for_key,
+    KMZ_LABEL_TOKEN,
+    layer_label_configured,
     _kmz_match_name_field,
     _kmz_path_key,
     _kmz_stamp_tree,
@@ -48,34 +51,38 @@ def _group_has_layer(item):
     return False
 
 
-class NoWheelComboBox(QComboBox):
-    def wheelEvent(self, event):
-        event.ignore()
-
-
 def _kmz_legend_pixmap(layer, max_icons=4, size=22):
     """图例预览。符号必须先 clone，不能用渲染器里那个临时对象。"""
     symbols = []
+    hidden = 0
     renderer = None
     try:
         renderer = layer.renderer() if layer is not None else None
     except Exception:
         renderer = None
     if renderer is not None:
+        hidden = 0
         try:
             for item in renderer.legendSymbolItems():
                 sym = item.symbol()
-                if sym is not None:
+                if sym is None:
+                    continue
+                if len(symbols) < max_icons:
                     symbols.append(sym.clone())
+                    continue
+                hidden += 1
+                if hidden >= 300:
+                    break
         except Exception:
             symbols = []
+            hidden = 0
     shown = symbols[:max_icons]
     if not shown:
         empty = QPixmap(1, size)
         empty.fill(Qt.GlobalColor.transparent)
         return empty
     gap = 3
-    extra = 28 if len(symbols) > max_icons else 0
+    extra = 28 if hidden else 0
     pm = QPixmap(len(shown) * (size + gap) + extra, size)
     pm.fill(Qt.GlobalColor.transparent)
     painter = QPainter(pm)
@@ -95,7 +102,7 @@ def _kmz_legend_pixmap(layer, max_icons=4, size=22):
             font = painter.font()
             font.setPointSize(8)
             painter.setFont(font)
-            painter.drawText(QRect(x, 0, extra, size), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, "+{}".format(len(symbols) - max_icons))
+            painter.drawText(QRect(x, 0, extra, size), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, "+{}".format(hidden))
     finally:
         painter.end()
     return pm
@@ -237,6 +244,8 @@ class KmzExportDialog(QWidget):
         self.setMinimumSize(0, 0)
         self.output_path = ""
         self._block = False
+        from .prefs import load_fid
+        self.fid = load_fid("export")
         self._unconfigured_full = ""
         self._applied_size = True
         self._scope_polygon = None
@@ -246,11 +255,15 @@ class KmzExportDialog(QWidget):
         self._scope_closing = False
         self._count_pending = False
         self._canvas_watched = False
+        self._col_sizing = False
+        self._name_ratio = 0.65
+        self._pair_span = 0
+        self._name_span_ready = False
         root = QVBoxLayout(self)
         root.setContentsMargins(12, 12, 12, 12)
         root.setSpacing(8)
         self.tree = QTreeWidget()
-        self.tree.setHeaderLabels(["导出", "图例", "预览", "导出名称", "显示字段", "分类", "字段"])
+        self.tree.setHeaderLabels(["导出", "图层", "预览", "导出名称", "显示字段", "分类", "字段", "备注"])
         self.tree.setColumnWidth(0, 52)
         self.tree.setColumnWidth(1, 120)
         self.tree.setColumnWidth(2, 72)
@@ -258,11 +271,11 @@ class KmzExportDialog(QWidget):
         self.tree.setColumnWidth(4, 108)
         self.tree.setColumnWidth(5, 96)
         self.tree.setColumnWidth(6, 64)
+        self.tree.setColumnWidth(7, 72)
         header = self.tree.header()
         header.setStretchLastSection(False)
         header.setSectionResizeMode(header_mode("Interactive"))
-        header.setSectionResizeMode(1, header_mode("Stretch"))
-        header.setSectionResizeMode(3, header_mode("Interactive"))
+        header.sectionResized.connect(self._on_name_section)
         header_font = header.font()
         header_font.setBold(True)
         header.setFont(header_font)
@@ -273,6 +286,8 @@ class KmzExportDialog(QWidget):
             "QTreeWidget::item:selected { background: #cfe3f7; color: #17324d; }"
             "QTreeWidget::item:selected:active { background: #cfe3f7; color: #17324d; }"
             "QTreeWidget::item:selected:!active { background: #e4eef8; color: #17324d; }"
+            "QTreeWidget::branch:selected, QTreeWidget::branch:selected:active { background: #cfe3f7; }"
+            "QTreeWidget::branch:selected:!active { background: #e4eef8; }"
             "QTreeWidget::item:hover { background: #f1f6fb; }"
             "QHeaderView::section { color: #263238; background: #eeeeee; font-weight: bold; }"
             "QComboBox { min-width: 0px; padding: 2px 6px; min-height: 24px; color: #263238; background: #ffffff; }"
@@ -306,7 +321,7 @@ class KmzExportDialog(QWidget):
         self.comboShared.setMinimumContentsLength(6)
         self.comboShared.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.comboShared.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self.comboShared.setToolTip("只差大小写的字段算同一个，例如 Name 和 NAME。选中后，每个图层的显示字段改成它自己的写法；没有的留空并标红。最多 5 个。")
+        self.comboShared.setToolTip("默认基于标注：要素名称用 QGIS 地图上的标注，可以是字段、表达式或规则。也可以选一个多图层共有的字段；没有该字段的图层留空并标红。只差大小写的字段算同一个。")
         shared.addWidget(self.comboShared, 1)
         self.lblUnconfiguredTitle = QLabel("未配置显示字段：")
         self.lblUnconfiguredTitle.setStyleSheet("color: #c62828; font-weight: bold;")
@@ -357,6 +372,38 @@ class KmzExportDialog(QWidget):
         ):
             piece.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
             scope_row.addWidget(piece, 1)
+        fid_wrap = QWidget()
+        fid_wrap.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        fid_row = QHBoxLayout(fid_wrap)
+        fid_row.setContentsMargins(0, 0, 0, 0)
+        fid_row.setSpacing(4)
+        self.btnFid = QPushButton("FID")
+        self.btnFid.setFixedWidth(52)
+        self.btnFid.setFixedHeight(28)
+        self.btnFid.setToolTip("只列出已有 FID 字段的图层。勾选后写出该字段；不勾选则不写出。关掉再打开，勾选回到 0。")
+        self.btnFid.setProperty("tip", "只列出已有 FID 字段的图层。勾选后写出该字段；不勾选则不写出。关掉再打开，勾选回到 0。")
+        self.btnFid.setStyleSheet(
+            "QPushButton { background: #f4fbfe; color: #023e8a; border: 1px solid #0277bd;"
+            " border-radius: 6px; padding: 2px 6px; min-width: 0px; font-weight: bold; }"
+            "QPushButton:hover { background: #d7f4fb; }"
+        )
+        self.btnFid.clicked.connect(self._edit_fid)
+        from .icons import tool_icon
+        self.btnFidSettings = QToolButton()
+        self.btnFidSettings.setAutoRaise(True)
+        self.btnFidSettings.setIcon(tool_icon("mActionOptions.svg", "设", "#01579b"))
+        self.btnFidSettings.setIconSize(QSize(18, 18))
+        self.btnFidSettings.setFixedSize(28, 28)
+        self.btnFidSettings.setToolTip("设置")
+        self.btnFidSettings.setProperty("tip", "设置")
+        self.btnFidSettings.setStyleSheet(
+            "QToolButton { background: #e0f7fa; border: 1px solid #0277bd; border-radius: 6px; }"
+            "QToolButton:hover { background: #b3e5fc; }"
+        )
+        self.btnFidSettings.clicked.connect(self._open_export_settings)
+        fid_row.addWidget(self.btnFid)
+        fid_row.addWidget(self.btnFidSettings)
+        scope_row.addWidget(fid_wrap, 0)
         options = QWidget()
         option_lay = QVBoxLayout(options)
         option_lay.setContentsMargins(0, 0, 0, 0)
@@ -388,7 +435,6 @@ class KmzExportDialog(QWidget):
         bottom.addWidget(self._option_frame(actions), 6)
         root.addLayout(bottom)
         self._fill()
-        self._watch_canvas()
         language_changed().connect(self._schedule_scope_counts)
         self._sync_info_height()
 
@@ -412,6 +458,8 @@ class KmzExportDialog(QWidget):
         return bool(self.chkLegend.isChecked())
 
     def _schedule_scope_counts(self, *_args):
+        if not self.isVisible():
+            return
         if self._count_pending:
             return
         self._count_pending = True
@@ -453,8 +501,28 @@ class KmzExportDialog(QWidget):
         def walk(item):
             for index in range(item.childCount()):
                 child = item.child(index)
-                if child.data(0, Qt.ItemDataRole.UserRole + 1) == "group":
+                kind = child.data(0, Qt.ItemDataRole.UserRole + 1)
+                if kind == "group":
                     walk(child)
+                    continue
+                if kind == "bucket":
+                    continue
+                if kind == "layer" and any(
+                    child.child(i).data(0, Qt.ItemDataRole.UserRole + 1) == "bucket"
+                    for i in range(child.childCount())
+                ):
+                    layer_id = child.data(0, Qt.ItemDataRole.UserRole + 2) or ""
+                    for i in range(child.childCount()):
+                        sub = child.child(i)
+                        if sub.data(0, Qt.ItemDataRole.UserRole + 1) != "bucket":
+                            continue
+                        if sub.checkState(0) != Qt.CheckState.Checked:
+                            continue
+                        try:
+                            stored = int(sub.data(0, Qt.ItemDataRole.UserRole + 5) or 0)
+                        except (TypeError, ValueError):
+                            stored = 0
+                        found.append((layer_id, max(0, stored)))
                     continue
                 if child.checkState(0) != Qt.CheckState.Checked:
                     continue
@@ -486,17 +554,20 @@ class KmzExportDialog(QWidget):
             return
         self._canvas = canvas
         self._canvas_watched = True
-        self.destroyed.connect(self._unwatch_canvas)
+        if not getattr(self, "_canvas_destroy_hooked", False):
+            self.destroyed.connect(self._unwatch_canvas)
+            self._canvas_destroy_hooked = True
 
     def _unwatch_canvas(self, *_args):
         canvas = getattr(self, "_canvas", None)
+        self._canvas = None
+        self._canvas_watched = False
         if canvas is None:
             return
         try:
             canvas.extentsChanged.disconnect(self._schedule_scope_counts)
         except Exception:
             return
-        self._canvas = None
 
     def _scope_ready(self):
         mode = self.scope_mode()
@@ -703,16 +774,19 @@ class KmzExportDialog(QWidget):
         if self._embedded:
             self._sync_info_height()
             self._elide_unconfigured()
+            QTimer.singleShot(0, self._fit_name_note)
             return
         if not self._applied_size:
             self._applied_size = True
             self.resize(self._want_w, self._want_h)
         self._sync_info_height()
         self._elide_unconfigured()
+        QTimer.singleShot(0, self._fit_name_note)
 
     def resizeEvent(self, event):
         super(KmzExportDialog, self).resizeEvent(event)
         self._elide_unconfigured()
+        self._fit_name_note()
 
     def _load_options(self):
         summary, empty = True, True
@@ -825,11 +899,10 @@ class KmzExportDialog(QWidget):
                     node.setData(0, Qt.ItemDataRole.UserRole + 1, "layer")
                     node.setData(0, Qt.ItemDataRole.UserRole + 2, layer_id)
                     node.setData(0, Qt.ItemDataRole.UserRole + 3, fields)
-                    matched = _kmz_match_name_field(layer, "Name") if layer is not None else None
-                    node.setData(0, Qt.ItemDataRole.UserRole + 4, matched or "")
-                    node.setData(0, Qt.ItemDataRole.UserRole + 6, [
-                        {"source": fname, "export": fname, "on": True} for fname in fields
-                    ])
+                    node.setData(0, Qt.ItemDataRole.UserRole + 4, KMZ_LABEL_TOKEN)
+                    specs = [{"source": fname, "export": fname, "on": True} for fname in fields]
+                    node.setData(0, Qt.ItemDataRole.UserRole + 6, specs)
+                    self._set_field_note(node, specs)
                     node.setForeground(1, QBrush(self._LAYER_COLOR))
                     preview = QLabel()
                     preview.setPixmap(_kmz_legend_pixmap(layer))
@@ -837,10 +910,8 @@ class KmzExportDialog(QWidget):
                     self.tree.setItemWidget(node, 2, preview)
                     combo = NoWheelComboBox()
                     combo.setEditable(False)
-                    combo.addItem("（空）", "")
-                    for fname in fields:
-                        combo.addItem(fname, fname)
-                    self._select_combo(combo, matched or "")
+                    self._fill_name_combo(combo, fields)
+                    self._select_combo(combo, KMZ_LABEL_TOKEN)
                     combo.currentIndexChanged.connect(
                         lambda _i, one=node: self._on_field_picked(one)
                     )
@@ -860,6 +931,7 @@ class KmzExportDialog(QWidget):
                         "选某个字段：用这个字段的不同值做子文件夹。"
                     )
                     self.tree.setItemWidget(node, 5, split)
+                    split.currentIndexChanged.connect(lambda _i, one=node: self._on_split_picked(one))
                     btn = styled_button("字段")
                     btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
                     btn.setStyleSheet(self._PLAIN_BTN)
@@ -877,12 +949,14 @@ class KmzExportDialog(QWidget):
         self.tree.expandAll()
         self.comboShared.blockSignals(True)
         self.comboShared.clear()
+        self.comboShared.addItem("基于标注", KMZ_LABEL_TOKEN)
         self.comboShared.addItem("（不统一）", "")
         shared_keys = [key for key in self._key_order if len(self._key_layers.get(key) or ()) >= 2][:5]
         for key in shared_keys:
             spellings = self._key_spellings.get(key) or [key]
             shown = spellings[0] if len(spellings) == 1 else " / ".join(spellings[:3])
             self.comboShared.addItem("{}（{}层）".format(shown, len(self._key_layers.get(key) or ())), key)
+        self.comboShared.setCurrentIndex(0)
         self.comboShared.blockSignals(False)
         self._block = False
         self._refresh_marks()
@@ -902,6 +976,15 @@ class KmzExportDialog(QWidget):
 
         walk(self.tree.invisibleRootItem())
 
+    def _fill_name_combo(self, combo, fields):
+        combo.blockSignals(True)
+        combo.clear()
+        combo.addItem("基于标注", KMZ_LABEL_TOKEN)
+        combo.addItem("（空）", "")
+        for fname in fields or []:
+            combo.addItem(fname, fname)
+        combo.blockSignals(False)
+
     def _select_combo(self, combo, field_name):
         if combo is None:
             return
@@ -910,6 +993,18 @@ class KmzExportDialog(QWidget):
         combo.setCurrentIndex(idx if idx >= 0 else 0)
         combo.blockSignals(False)
 
+    def _paint_label_choice(self, combo, unconfigured):
+        if combo is None:
+            return
+        model = combo.model()
+        index = combo.findData(KMZ_LABEL_TOKEN)
+        if model is None or index < 0 or not hasattr(model, "item"):
+            return
+        item = model.item(index)
+        if item is None:
+            return
+        item.setForeground(QBrush(self._MISSING_COLOR if unconfigured else QColor("#263238")))
+
     def _mark_field(self, node, missing):
         kind = node.data(0, Qt.ItemDataRole.UserRole + 1)
         if kind == "group":
@@ -917,13 +1012,96 @@ class KmzExportDialog(QWidget):
             return
         node.setForeground(1, QBrush(self._MISSING_COLOR if missing else self._LAYER_COLOR))
         combo = self.tree.itemWidget(node, 4)
-        if combo is not None:
-            combo.setStyleSheet("QComboBox { color: #c62828; }" if missing else "")
+        if combo is None:
+            return
+        label_off = not layer_label_configured(self._layer_of(node))
+        self._paint_label_choice(combo, label_off)
+        current = combo.currentData()
+        show_red = bool(missing) or (label_off and current == KMZ_LABEL_TOKEN)
+        combo.setStyleSheet("QComboBox { color: #c62828; }" if show_red else "")
+
+    def _field_note(self, specs):
+        names = []
+        for spec in specs or []:
+            if not isinstance(spec, dict) or not spec.get("on", True):
+                continue
+            name = (spec.get("export") or spec.get("source") or "").strip()
+            if name:
+                names.append(name)
+        return "、".join(names)
+
+    def _set_field_note(self, node, specs=None):
+        if specs is None:
+            specs = node.data(0, Qt.ItemDataRole.UserRole + 6) or []
+        text = self._field_note(specs)
+        node.setText(7, text)
+        node.setToolTip(7, text)
+
+    def apply_note_column(self):
+        self._note_force = True
+        self._fit_name_note()
+        self._note_force = False
+
+    def _fit_name_note(self):
+        if self._col_sizing:
+            return
+        from .prefs import pref
+
+        show = bool(pref("export.show_note", True))
+        view = self.tree.viewport().width()
+        if view < 240:
+            return
+        fixed = 0
+        for index in (0, 2, 3, 4, 5, 6):
+            fixed += self.tree.columnWidth(index)
+        pair = view - fixed
+        if pair < 120:
+            return
+        switched = getattr(self, "_note_visible", None) != show or getattr(self, "_note_force", False)
+        self._note_visible = show
+        if not show:
+            self._col_sizing = True
+            self.tree.setColumnHidden(7, True)
+            self.tree.setColumnWidth(1, max(72, pair))
+            self._col_sizing = False
+            self._pair_span = self.tree.columnWidth(1)
+            self._name_span_ready = True
+            return
+        self._col_sizing = True
+        self.tree.setColumnHidden(7, False)
+        self._col_sizing = False
+        if not self._name_span_ready:
+            self._name_ratio = 0.65
+            self._name_span_ready = True
+        elif not switched and abs(pair - self._pair_span) < 8:
+            return
+        ratio = self._name_ratio if 0.15 < self._name_ratio < 0.85 else 0.65
+        left = max(72, int(round(pair * ratio)))
+        note = pair - left
+        if note < 48:
+            note = 48
+            left = max(72, pair - note)
+        self._col_sizing = True
+        self.tree.setColumnWidth(1, left)
+        self.tree.setColumnWidth(7, note)
+        self._col_sizing = False
+        self._pair_span = self.tree.columnWidth(1) + self.tree.columnWidth(7)
+
+    def _on_name_section(self, index, _old, _new):
+        if self._col_sizing or index not in (1, 7) or self.tree.isColumnHidden(7):
+            return
+        total = self.tree.columnWidth(1) + self.tree.columnWidth(7)
+        if total < 40:
+            return
+        self._name_ratio = self.tree.columnWidth(1) / float(total)
+        self._pair_span = total
+        self._name_span_ready = True
 
     def _apply_shared_field(self, _index=None):
         if self._block:
             return
         chosen = self.comboShared.currentData() or ""
+        self._block = True
 
         def walk(item):
             for i in range(item.childCount()):
@@ -934,10 +1112,14 @@ class KmzExportDialog(QWidget):
                 fields = list(child.data(0, Qt.ItemDataRole.UserRole + 3) or [])
                 combo = self.tree.itemWidget(child, 4)
                 if not chosen:
-                    default = child.data(0, Qt.ItemDataRole.UserRole + 4) or ""
-                    self._select_combo(combo, default if default in fields else "")
+                    default = child.data(0, Qt.ItemDataRole.UserRole + 4) or KMZ_LABEL_TOKEN
+                    self._select_combo(combo, default if default == KMZ_LABEL_TOKEN or default in fields else "")
                     picked = combo.currentData() if combo is not None else ""
                     self._mark_field(child, not picked)
+                    continue
+                if chosen == KMZ_LABEL_TOKEN:
+                    self._select_combo(combo, KMZ_LABEL_TOKEN)
+                    self._mark_field(child, False)
                     continue
                 actual = _kmz_field_for_key(fields, chosen)
                 if actual:
@@ -947,7 +1129,10 @@ class KmzExportDialog(QWidget):
                     self._select_combo(combo, "")
                     self._mark_field(child, True)
 
-        walk(self.tree.invisibleRootItem())
+        try:
+            walk(self.tree.invisibleRootItem())
+        finally:
+            self._block = False
         self._refresh_unconfigured()
 
     def _on_field_picked(self, node):
@@ -956,13 +1141,43 @@ class KmzExportDialog(QWidget):
         combo = self.tree.itemWidget(node, 4)
         picked = combo.currentData() if combo is not None else ""
         self._mark_field(node, not picked)
+        if self.comboShared.currentData():
+            self.comboShared.blockSignals(True)
+            shared_off = self.comboShared.findData("")
+            if shared_off >= 0:
+                self.comboShared.setCurrentIndex(shared_off)
+            self.comboShared.blockSignals(False)
         self._refresh_unconfigured()
+
+    def _bucket_snapshot(self, node):
+        rows = []
+        for index in range(node.childCount()):
+            child = node.child(index)
+            if child.data(0, Qt.ItemDataRole.UserRole + 1) != "bucket":
+                continue
+            field_box = self.tree.itemWidget(child, 4)
+            field = field_box.currentData() if field_box is not None else ""
+            rows.append({
+                "legend": child.data(0, Qt.ItemDataRole.UserRole + 7) or "",
+                "checked": child.checkState(0) == Qt.CheckState.Checked,
+                "export_name": self._name_text(child),
+                "display_field": str(field or ""),
+            })
+        return rows
 
     def _on_item_changed(self, item, column):
         if self._block or column != 0:
             return
         self._block = True
         state = item.checkState(0)
+        kind = item.data(0, Qt.ItemDataRole.UserRole + 1)
+        if kind == "bucket":
+            self._block = False
+            parent = item.parent()
+            if parent is not None:
+                self._sync_parent(parent)
+            self._schedule_scope_counts()
+            return
         if item.childCount() and state in (Qt.CheckState.Checked, Qt.CheckState.Unchecked):
             self._set_children(item, state)
         self._block = False
@@ -982,7 +1197,12 @@ class KmzExportDialog(QWidget):
             if item.child(i).checkState(0) == Qt.CheckState.Checked:
                 any_checked = True
                 break
-        item.setCheckState(0, Qt.CheckState.Checked if any_checked else Qt.CheckState.Unchecked)
+        was = self._block
+        self._block = True
+        try:
+            item.setCheckState(0, Qt.CheckState.Checked if any_checked else Qt.CheckState.Unchecked)
+        finally:
+            self._block = was
 
     def _set_all(self, state):
         self._block = True
@@ -1135,13 +1355,129 @@ class KmzExportDialog(QWidget):
         dlg = KmzFieldDialog(specs, self)
         if run_dialog(dlg) != QDialog.DialogCode.Accepted:
             return
-        node.setData(0, Qt.ItemDataRole.UserRole + 6, dlg.specs())
+        specs = dlg.specs()
+        node.setData(0, Qt.ItemDataRole.UserRole + 6, specs)
+        self._set_field_note(node, specs)
 
     def _name_text(self, node):
         edit = self.tree.itemWidget(node, 3)
         if edit is None:
             return ""
         return edit.text()
+
+    def _open_export_settings(self):
+        from .settings_dialog import show_settings
+
+        host = getattr(self, "_main", None) or self.window()
+        show_settings(host, "export")
+
+    def _edit_fid(self):
+        from .fid_choice import fid_field_name
+        from .fid_dialog import edit_fid
+        from .prefs import save_fid
+
+        layers = []
+
+        def walk(item):
+            for index in range(item.childCount()):
+                child = item.child(index)
+                kind = child.data(0, Qt.ItemDataRole.UserRole + 1)
+                if kind == "group":
+                    walk(child)
+                    continue
+                if kind != "layer":
+                    continue
+                layer_id = child.data(0, Qt.ItemDataRole.UserRole + 2) or ""
+                legend = child.data(0, Qt.ItemDataRole.UserRole + 7) or layer_id
+                try:
+                    count = int(child.data(0, Qt.ItemDataRole.UserRole + 5) or 0)
+                except (TypeError, ValueError):
+                    count = 0
+                layer = QgsProject.instance().mapLayer(layer_id) if layer_id else None
+                names = []
+                if layer is not None:
+                    try:
+                        names = [field.name() for field in layer.fields()]
+                    except Exception:
+                        names = []
+                if layer_id and fid_field_name(names):
+                    layers.append((layer_id, legend, count))
+        walk(self.tree.invisibleRootItem())
+        self.fid.prune([layer_id for layer_id, _name, _count in layers])
+        edit_fid(self, self.fid, layers)
+        save_fid("export", self.fid)
+
+    def _layer_of(self, node):
+        layer_id = node.data(0, Qt.ItemDataRole.UserRole + 2) or ""
+        if not layer_id:
+            return None
+        return QgsProject.instance().mapLayer(layer_id)
+
+    def _on_split_picked(self, node):
+        if self._block:
+            return
+        self._sync_split_rows(node)
+        self._schedule_scope_counts()
+
+    def _clear_buckets(self, node):
+        for index in range(node.childCount() - 1, -1, -1):
+            child = node.child(index)
+            if child.data(0, Qt.ItemDataRole.UserRole + 1) == "bucket":
+                node.removeChild(child)
+
+    def _sync_split_rows(self, node, saved=None):
+        from .prefs import pref
+        from .qgis_export import bucket_counts
+
+        was = self._block
+        self._block = True
+        try:
+            self._clear_buckets(node)
+            mode = self._split_value(node)
+            layer = self._layer_of(node)
+            if not mode or layer is None:
+                return
+            counted = bucket_counts(layer, mode)
+            if not pref("export.other_bucket", True):
+                counted = [(label, count) for label, count in counted if label != "其他"]
+            parent_field = ""
+            combo = self.tree.itemWidget(node, 4)
+            if combo is not None:
+                parent_field = combo.currentData() or ""
+            fields = list(node.data(0, Qt.ItemDataRole.UserRole + 3) or [])
+            by_label = {}
+            for rec in saved or []:
+                if isinstance(rec, dict):
+                    by_label[rec.get("legend") or ""] = rec
+            for label, count in counted:
+                child = QTreeWidgetItem(node)
+                child.setFlags((child.flags() | Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled) & ~Qt.ItemFlag.ItemIsEditable)
+                rec = by_label.get(label) or {}
+                child.setCheckState(0, Qt.CheckState.Checked if rec.get("checked", True) else Qt.CheckState.Unchecked)
+                child.setData(0, Qt.ItemDataRole.UserRole + 1, "bucket")
+                child.setData(0, Qt.ItemDataRole.UserRole + 2, node.data(0, Qt.ItemDataRole.UserRole + 2) or "")
+                child.setData(0, Qt.ItemDataRole.UserRole + 5, int(count or 0))
+                child.setData(0, Qt.ItemDataRole.UserRole + 7, label)
+                shown = tr("其他") if label == "其他" else label
+                child.setText(1, "{0}  {1}".format(int(count or 0), shown))
+                child.setForeground(1, QBrush(self._LAYER_COLOR))
+                name = QLineEdit(rec.get("export_name") or shown)
+                self.tree.setItemWidget(child, 3, name)
+                field_box = NoWheelComboBox()
+                self._fill_name_combo(field_box, fields)
+                wanted = rec.get("display_field")
+                if wanted is None:
+                    wanted = parent_field
+                if wanted == KMZ_LABEL_TOKEN or wanted in fields or wanted == "":
+                    self._select_combo(field_box, wanted if wanted is not None else KMZ_LABEL_TOKEN)
+                else:
+                    self._select_combo(field_box, _kmz_field_for_key(fields, wanted) or "")
+                field_box.currentIndexChanged.connect(lambda _i, one=child: self._on_field_picked(one))
+                self.tree.setItemWidget(child, 4, field_box)
+                self._mark_field(child, not (field_box.currentData() or ""))
+            node.setExpanded(True)
+        finally:
+            self._block = was
 
     def plan(self):
         layers = {}
@@ -1160,7 +1496,30 @@ class KmzExportDialog(QWidget):
                         checked_groups.append(path)
                     walk(child)
                     continue
-                if child.checkState(0) != Qt.CheckState.Checked:
+                if kind == "bucket":
+                    continue
+                if kind != "layer":
+                    continue
+                buckets = []
+                bucket_names = {}
+                bucket_fields = {}
+                for index in range(child.childCount()):
+                    sub = child.child(index)
+                    if sub.data(0, Qt.ItemDataRole.UserRole + 1) != "bucket":
+                        continue
+                    if sub.checkState(0) != Qt.CheckState.Checked:
+                        continue
+                    label = sub.data(0, Qt.ItemDataRole.UserRole + 7) or ""
+                    buckets.append(label)
+                    bucket_names[label] = self._name_text(sub).strip() or label
+                    field_box = self.tree.itemWidget(sub, 4)
+                    field = field_box.currentData() if field_box is not None else ""
+                    bucket_fields[label] = str(field or "").strip()
+                split = self._split_value(child)
+                if split:
+                    if not buckets:
+                        continue
+                elif child.checkState(0) != Qt.CheckState.Checked:
                     continue
                 combo = self.tree.itemWidget(child, 4)
                 field = ""
@@ -1171,12 +1530,33 @@ class KmzExportDialog(QWidget):
                 layers[child.data(0, Qt.ItemDataRole.UserRole + 2) or ""] = {
                     "export_name": export_name,
                     "name_field": str(field or "").strip(),
-                    "split": self._split_value(child),
+                    "split": split,
                     "fields": list(child.data(0, Qt.ItemDataRole.UserRole + 6) or []),
+                    "buckets": buckets if split else None,
+                    "bucket_names": bucket_names if split else {},
+                    "bucket_fields": bucket_fields if split else {},
                 }
 
         walk(self.tree.invisibleRootItem())
         return {"layers": layers, "groups": groups, "checked_groups": checked_groups}
+
+    def layers_missing_labels(self):
+        names = []
+        for layer_id, spec in (self.plan().get("layers") or {}).items():
+            if spec.get("split"):
+                uses = any(
+                    str(value or "") == KMZ_LABEL_TOKEN
+                    for value in (spec.get("bucket_fields") or {}).values()
+                )
+            else:
+                uses = spec.get("name_field") == KMZ_LABEL_TOKEN
+            if not uses:
+                continue
+            layer = QgsProject.instance().mapLayer(layer_id) if layer_id else None
+            if layer_label_configured(layer):
+                continue
+            names.append(spec.get("export_name") or layer_id)
+        return names
 
     def _snapshot(self):
         layers = []
@@ -1196,6 +1576,8 @@ class KmzExportDialog(QWidget):
                     })
                     walk(child)
                     continue
+                if kind == "bucket":
+                    continue
                 combo = self.tree.itemWidget(child, 4)
                 field = combo.currentData() if combo is not None else ""
                 layers.append({
@@ -1205,6 +1587,7 @@ class KmzExportDialog(QWidget):
                     "display_field": str(field or ""),
                     "split": self._split_value(child),
                     "fields": list(child.data(0, Qt.ItemDataRole.UserRole + 6) or []),
+                    "buckets": self._bucket_snapshot(child),
                 })
 
         walk(self.tree.invisibleRootItem())
@@ -1287,8 +1670,15 @@ class KmzExportDialog(QWidget):
                         if edit is not None:
                             edit.setText(rec.get("export_name") or "")
                     fields = list(child.data(0, Qt.ItemDataRole.UserRole + 3) or [])
-                    display = rec.get("display_field") or ""
-                    actual = display if display in fields else (_kmz_field_for_key(fields, display) or "")
+                    display = rec.get("display_field")
+                    if display is None:
+                        display = ""
+                    if display == KMZ_LABEL_TOKEN:
+                        actual = KMZ_LABEL_TOKEN
+                    elif display:
+                        actual = display if display in fields else (_kmz_field_for_key(fields, display) or "")
+                    else:
+                        actual = ""
                     self._select_combo(self.tree.itemWidget(child, 4), actual)
                     split = rec.get("split")
                     if split is None:
@@ -1298,7 +1688,10 @@ class KmzExportDialog(QWidget):
                     if split == "qgis" and not child.data(0, Qt.ItemDataRole.UserRole + 8):
                         split = ""
                     self._select_split(self.tree.itemWidget(child, 5), split)
-                    child.setData(0, Qt.ItemDataRole.UserRole + 6, _kmz_merge_field_specs(fields, rec.get("fields")))
+                    self._sync_split_rows(child, rec.get("buckets") or [])
+                    specs = _kmz_merge_field_specs(fields, rec.get("fields"))
+                    child.setData(0, Qt.ItemDataRole.UserRole + 6, specs)
+                    self._set_field_note(child, specs)
 
             walk(self.tree.invisibleRootItem())
             for leftover in pending.values():

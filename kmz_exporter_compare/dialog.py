@@ -4,7 +4,7 @@
 import os
 
 from qgis.PyQt.QtCore import QSettings, QSize, Qt, pyqtSignal
-from qgis.PyQt.QtGui import QFont, QFontMetrics, QIcon
+from qgis.PyQt.QtGui import QFont, QFontMetrics, QIcon, QPixmap
 from qgis.PyQt.QtWidgets import (
     QAction,
     QCheckBox,
@@ -12,6 +12,7 @@ from qgis.PyQt.QtWidgets import (
     QDialog,
     QFileDialog,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -25,9 +26,9 @@ from qgis.PyQt.QtWidgets import (
     QWidget,
 )
 from .help_dialog import show_help
-from .qtutil import apply_taskbar_window, pointer_pos, run_menu
+from .qtutil import apply_taskbar_window, pointer_pos, polish_light_selection, run_menu
 from .button_marks import decorate_button, mark_icon
-from .i18n import current_language, known_languages, language_changed, set_language, text_in, tr
+from .i18n import current_language, language_changed, set_language, tr
 from .i18n.stamp import retranslate_tree, stamp_tree
 
 _SETTINGS = "KMZExporterCompare"
@@ -39,7 +40,7 @@ _FIELDS = Qt.ItemDataRole.UserRole + 3
 _STYLE = """
 #KmzMainDialog {
     background: qlineargradient(x1:0,y1:0,x2:0,y2:1,
-        stop:0 #e8f5e9, stop:0.5 #f1f8e9, stop:1 #fffde7);
+        stop:0 #d7f4fb, stop:0.45 #7ec8e3, stop:1 #0b6e99);
 }
 #KmzMainDialog QToolBar {
     background: transparent;
@@ -55,30 +56,35 @@ _STYLE = """
     border-radius: 4px;
 }
 #KmzMainDialog QToolBar QToolButton:hover {
-    background: #ffffff;
+    background: #e0f7fa;
+}
+#KmzMainDialog QFrame#homeRow {
+    background: #f4fbfe;
+    border: 1px solid #01579b;
+    border-radius: 12px;
 }
 QGroupBox {
     font-size: 13px;
     font-weight: bold;
-    border: 1px solid #c8e6c9;
+    border: 1px solid #81d4fa;
     border-radius: 10px;
     margin-top: 10px;
     padding: 14px 12px 12px 12px;
-    background: #fafafa;
+    background: #f4fbfe;
 }
 QGroupBox::title {
     subcontrol-origin: margin;
     subcontrol-position: top left;
     left: 16px;
     padding: 4px 12px;
-    color: #2e7d32;
-    background: #e8f5e9;
+    color: #01579b;
+    background: #e0f7fa;
     border-radius: 8px;
     font-size: 12px;
 }
 QRadioButton, QCheckBox {
     spacing: 10px;
-    color: #37474f;
+    color: #023e8a;
     font-size: 12px;
     padding: 4px 0;
 }
@@ -86,16 +92,16 @@ QRadioButton::indicator, QCheckBox::indicator {
     width: 18px;
     height: 18px;
     border-radius: 9px;
-    border: 2px solid #81c784;
+    border: 2px solid #4fc3f7;
     background: #fff;
 }
 QRadioButton::indicator:checked, QCheckBox::indicator:checked {
-    background: #66bb6a;
-    border-color: #66bb6a;
+    background: #0096c7;
+    border-color: #0277bd;
 }
 QPushButton {
     background: qlineargradient(x1:0,y1:0,x2:0,y2:1,
-        stop:0 #81c784, stop:1 #66bb6a);
+        stop:0 #48cae4, stop:1 #0077b6);
     color: #fff;
     border: none;
     padding: 8px 12px;
@@ -106,25 +112,23 @@ QPushButton {
 }
 QPushButton:hover {
     background: qlineargradient(x1:0,y1:0,x2:0,y2:1,
-        stop:0 #a5d6a7, stop:1 #81c784);
+        stop:0 #90e0ef, stop:1 #0096c7);
 }
-QPushButton:pressed { background: #4caf50; }
+QPushButton:pressed { background: #014f86; }
 #KmzMainDialog QFrame#hubBtn {
     background: qlineargradient(x1:0,y1:0,x2:0,y2:1,
-        stop:0 #81c784, stop:1 #66bb6a);
-    border: 1px solid #43a047;
-    border-bottom: 2px solid #2e7d32;
+        stop:0 #48cae4, stop:1 #0077b6);
+    border: 1px solid #023e8a;
+    border-bottom: 2px solid #023e8a;
     border-radius: 8px;
-    min-height: 36px;
-    min-width: 0px;
 }
 #KmzMainDialog QFrame#hubBtn:hover {
     background: qlineargradient(x1:0,y1:0,x2:0,y2:1,
-        stop:0 #a5d6a7, stop:1 #81c784);
+        stop:0 #90e0ef, stop:1 #0096c7);
 }
 #KmzMainDialog QFrame#hubBtn[pressed="true"] {
-    background: #4caf50;
-    border-bottom: 1px solid #2e7d32;
+    background: #014f86;
+    border-bottom: 1px solid #023e8a;
 }
 #opList {
     background: transparent;
@@ -137,9 +141,31 @@ QPushButton:pressed { background: #4caf50; }
     min-height: 22px;
 }
 #opList::item:selected {
-    background: #c8e6c9;
-    color: #1b5e20;
+    background: #cfe3f7;
+    color: #17324d;
     border-radius: 4px;
+}
+QTreeWidget, QTreeView, QTableWidget, QTableView, QListWidget, QListView {
+    selection-background-color: #cfe3f7;
+    selection-color: #17324d;
+    show-decoration-selected: 1;
+    outline: none;
+}
+QTreeWidget::item:selected, QTreeView::item:selected,
+QTableWidget::item:selected, QTableView::item:selected,
+QListWidget::item:selected, QListView::item:selected,
+QTreeWidget::item:selected:active, QTreeView::item:selected:active,
+QTableWidget::item:selected:active, QListWidget::item:selected:active,
+QTreeWidget::branch:selected, QTreeView::branch:selected,
+QTreeWidget::branch:selected:active, QTreeView::branch:selected:active {
+    background: #cfe3f7;
+    color: #17324d;
+}
+QTreeWidget::item:selected:!active, QTreeView::item:selected:!active,
+QTableWidget::item:selected:!active, QListWidget::item:selected:!active,
+QTreeWidget::branch:selected:!active, QTreeView::branch:selected:!active {
+    background: #e4eef8;
+    color: #17324d;
 }
 #KmzMainDialog QPushButton#homeOk {
     min-height: 26px;
@@ -148,26 +174,26 @@ QPushButton:pressed { background: #4caf50; }
     font-size: 12px;
 }
 #opFrame {
-    border: 1px solid #c8e6c9;
+    border: 1px solid #81d4fa;
     border-radius: 10px;
-    background: #fafafa;
+    background: #f4fbfe;
 }
 #pageTitle {
-    color: #1b5e20;
+    color: #01579b;
     font-size: 15px;
     font-weight: bold;
     background: transparent;
 }
 QTreeWidget, QTextEdit, QLineEdit, QComboBox {
     background: #fff;
-    border: 1px solid #c8e6c9;
+    border: 1px solid #81d4fa;
     border-radius: 8px;
     padding: 4px;
     font-size: 12px;
-    color: #37474f;
+    color: #023e8a;
 }
-QLabel { color: #37474f; font-size: 12px; background: transparent; }
-#hintLabel { color: #5d7a8c; font-size: 11px; }
+QLabel { color: #023e8a; font-size: 12px; background: transparent; }
+#hintLabel { color: #0277bd; font-size: 11px; }
 """
 
 _LANGUAGES = (
@@ -180,14 +206,6 @@ _LANGUAGES = (
     ("de", "Deutsch"),
     ("ja", "日本語"),
     ("ko", "한국어"),
-)
-_HUB_CARDS = (
-    ("导出 KMZ", "按组写出，可另存 KML"),
-    ("手动样式", "配对后再替换样式"),
-    ("自动样式", "按文件夹名套参考样式"),
-    ("坐标对比", "仅一侧，或同名移动"),
-    ("图层对比", "数量与 Name、字段或点线面"),
-    ("KMZ 字段匹配", "参考字段与气球"),
 )
 
 
@@ -204,13 +222,14 @@ def _plugin_version():
 
 
 _PAGE_SIZE = {
-    "home": (240, 380),
+    "home": (640, 400),
     "export": (800, 700),
     "names": (640, 520),
     "auto": (560, 460),
     "manual": (560, 480),
     "coords": (800, 700),
     "refmap": (860, 720),
+    "kedit": (920, 640),
 }
 _LAYOUT_ID = "16"
 
@@ -228,29 +247,76 @@ def _page_size(key, raw):
     return _PAGE_SIZE.get(key, (350, 320))
 
 
-def _advance(metrics, text):
-    if hasattr(metrics, "horizontalAdvance"):
-        return metrics.horizontalAdvance(text)
-    return metrics.boundingRect(text).width()
-
-
 _HOME_EDGE = 16  # dialog left/right margins
+_HUB_COLS = 4
+_HUB_ROWS = 2
+_HUB_CELL = 150
+_HUB_GAP = 8
+_HUB_IMAGE_H = 100
+_HUB_TITLE_H = 50
+_HUB_ART = {
+    "hub_export": "export_kmz.png",
+    "hub_manual": "manual_style.png",
+    "hub_auto": "auto_style.png",
+    "hub_coords": "coord_compare.png",
+    "hub_names": "layer_compare.png",
+    "hub_refmap": "field_match.png",
+    "hub_kedit": "kmz_edit.png",
+}
 
 
-def home_column_mins(title_font, desc_font):
-    """Minimum home width from the five hub buttons alone."""
-    title_metrics = QFontMetrics(title_font)
-    desc_metrics = QFontMetrics(desc_font)
-    right = 0
-    for lang in known_languages():
-        for title, desc in _HUB_CARDS:
-            title_w = _advance(title_metrics, text_in(lang, title)) + 20 + 6
-            desc_w = _advance(desc_metrics, text_in(lang, desc))
-            right = max(right, title_w, desc_w)
-    # hub frame margins 6+6 and a little room so French titles are not clipped
-    right += 12 + 12 + 8
-    total = right + _HOME_EDGE
-    return right, total
+def _home_grid_size():
+    width = _HUB_COLS * _HUB_CELL + (_HUB_COLS - 1) * _HUB_GAP
+    height = _HUB_ROWS * _HUB_CELL + (_HUB_ROWS - 1) * _HUB_GAP
+    return width, height
+
+
+def home_column_mins(title_font=None, desc_font=None):
+    """Home width is the 4-column grid. Titles wrap inside each cell."""
+    width, _height = _home_grid_size()
+    return width, width + _HOME_EDGE
+
+
+def _hub_pixmap(mark_key):
+    name = _HUB_ART.get(mark_key) or ""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "icons", "hub", name)
+    pix = QPixmap(path)
+    if pix.isNull():
+        return pix
+    target = QSize(_HUB_CELL, _HUB_IMAGE_H)
+    if pix.size() != target:
+        pix = pix.scaled(
+            target,
+            Qt.AspectRatioMode.IgnoreAspectRatio,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+    return pix
+
+
+def _two_lines(text, font, width):
+    """One line when it fits, otherwise two. The second line is shortened."""
+    raw = " ".join(str(text or "").split())
+    if not raw:
+        return ""
+    metrics = QFontMetrics(font)
+    if metrics.horizontalAdvance(raw) <= width:
+        return raw
+    limit = 1
+    for index in range(1, len(raw) + 1):
+        if metrics.horizontalAdvance(raw[:index]) <= width:
+            limit = index
+        else:
+            break
+    split_at = raw.rfind(" ", 0, limit + 1)
+    if split_at < max(1, limit // 2):
+        split_at = limit
+    first = raw[:split_at].strip()
+    second = raw[split_at:].strip()
+    if not second:
+        return metrics.elidedText(raw, Qt.TextElideMode.ElideRight, width)
+    if metrics.horizontalAdvance(second) > width:
+        second = metrics.elidedText(second, Qt.TextElideMode.ElideRight, width)
+    return first + "\n" + second
 
 
 def _settings():
@@ -353,50 +419,51 @@ class _HubButton(QFrame):
 
     def __init__(self, title, desc, mark_key=None, parent=None):
         super(_HubButton, self).__init__(parent)
+        self._title_id = title
+        self._desc_id = desc
         self.setObjectName("hubBtn")
         self.setProperty("hubDesc", desc)
         self.setProperty("pressed", False)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-        self.setMinimumWidth(0)
+        self.setFixedSize(_HUB_CELL, _HUB_CELL)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(6, 4, 6, 4)
+        layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
-        title_row = QHBoxLayout()
-        title_row.setSpacing(6)
-        title_row.setContentsMargins(0, 0, 0, 0)
-        title_row.addStretch(1)
-        if mark_key:
-            icon_label = QLabel()
-            icon_label.setPixmap(mark_icon(mark_key, 20).pixmap(20, 20))
-            icon_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-            title_row.addWidget(icon_label, 0, Qt.AlignmentFlag.AlignVCenter)
-        self.title_label = QLabel(tr(title))
+        picture = QLabel()
+        picture.setFixedSize(_HUB_CELL, _HUB_IMAGE_H)
+        picture.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        picture.setPixmap(_hub_pixmap(mark_key))
+        picture.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        layout.addWidget(picture)
+        self.title_label = QLabel()
         self.title_label.setObjectName("hubTitle")
         self.title_label.setProperty("msgid", title)
         self.title_label.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter)
-        self.title_label.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
+        self.title_label.setFixedSize(_HUB_CELL, _HUB_TITLE_H)
+        self.title_label.setWordWrap(False)
         self.title_label.setStyleSheet(
-            "color: #ffffff; font-size: 13px; font-weight: bold; background: transparent;"
+            "color: #ffffff; font-weight: bold; background: transparent;"
         )
         self.title_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        title_row.addWidget(self.title_label, 0, Qt.AlignmentFlag.AlignVCenter)
-        title_row.addStretch(1)
-        layout.addLayout(title_row)
-        self.desc_label = QLabel(tr(desc))
-        self.desc_label.setObjectName("hubDesc")
-        self.desc_label.setProperty("msgid", desc)
-        self.desc_label.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter)
-        self.desc_label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
-        self.desc_label.setWordWrap(False)
-        self.title_label.setWordWrap(False)
-        self.desc_label.setStyleSheet(
-            "color: #102418; font-size: 10px; font-weight: normal; background: transparent;"
-        )
-        self.desc_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        layout.addWidget(self.desc_label, 0, Qt.AlignmentFlag.AlignHCenter)
-        layout.addStretch(1)
-        self.setToolTip(tr(desc))
+        layout.addWidget(self.title_label)
+        self.refresh_caption()
+
+    def refresh_caption(self):
+        shown = tr(self._title_id)
+        chosen = None
+        wrapped = shown
+        for size in (12, 11, 10):
+            font = QFont(self.font())
+            font.setPixelSize(size)
+            font.setBold(True)
+            wrapped = _two_lines(shown, font, _HUB_CELL - 12)
+            chosen = font
+            second = wrapped.split("\n", 1)[1] if "\n" in wrapped else ""
+            if not second.endswith("…"):
+                break
+        self.title_label.setFont(chosen)
+        self.title_label.setText(wrapped)
+        self.setToolTip(tr(self._desc_id))
 
     def _paint_pressed(self, pressed):
         self.setProperty("pressed", pressed)
@@ -436,12 +503,13 @@ class MainDialog(QDialog):
         self.setStyleSheet(_STYLE)
         self.setWindowTitle(self._title())
         self.setWindowIcon(QIcon(os.path.join(os.path.dirname(os.path.abspath(__file__)), "icon.png")))
-        self.resize(220, 320)
+        self.resize(640, 400)
         self._block = False
         self._page_key = "home"
         self._shown = False
         self._home_pos = None
-        self._home_min_w = 220
+        self._home_min_w = 640
+        self._home_min_h = 400
         self._home_right_min = 0
         self._pages = {}
         root = QVBoxLayout(self)
@@ -488,16 +556,9 @@ class MainDialog(QDialog):
         trail = QWidget()
         trail.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         self.toolbar.addWidget(trail)
-        root.addWidget(self.toolbar)
         self.stack = _PageStack()
         root.addWidget(self.stack, 1)
         self._build_home()
-        self._build_export_page()
-        self._build_names_page()
-        self._build_auto_page()
-        self._build_manual_page()
-        self._build_refmap_page()
-        self._build_coords_page()
         self._load_settings()
         stamp_tree(self)
         from .button_marks import watch_button_fit
@@ -506,6 +567,7 @@ class MainDialog(QDialog):
 
     def showEvent(self, event):
         super(MainDialog, self).showEvent(event)
+        polish_light_selection(self)
         if not self._shown:
             self._shown = True
             self._apply_size(self._page_key)
@@ -524,6 +586,18 @@ class MainDialog(QDialog):
 
     def open_page(self, key):
         if key not in self._pages:
+            build = {
+                "export": self._build_export_page,
+                "names": self._build_names_page,
+                "auto": self._build_auto_page,
+                "manual": self._build_manual_page,
+                "refmap": self._build_refmap_page,
+                "kedit": self._build_kedit_page,
+                "coords": self._build_coords_page,
+            }.get(key)
+            if build is not None:
+                build()
+        if key not in self._pages:
             key = "home"
         leaving = self._page_key
         if self.isVisible():
@@ -532,7 +606,15 @@ class MainDialog(QDialog):
                 self._remember_home_pos()
         self._page_key = key
         self.stack.setCurrentWidget(self._pages[key])
-        self.toolbar.setVisible(key == "home")
+        if leaving == "export" and key != "export":
+            panel = getattr(self, "_export_panel", None)
+            if panel is not None and hasattr(panel, "_unwatch_canvas"):
+                panel._unwatch_canvas()
+        if key == "export":
+            panel = getattr(self, "_export_panel", None)
+            if panel is not None and hasattr(panel, "_watch_canvas"):
+                panel._watch_canvas()
+                panel._schedule_scope_counts()
         if key == "coords":
             from .origin_pages import reload_coord_project
             reload_coord_project(self)
@@ -544,6 +626,7 @@ class MainDialog(QDialog):
                 self._center_on_qgis()
             from .button_marks import refit_buttons
             refit_buttons(self)
+        polish_light_selection(self._pages.get(key) or self)
 
     def _remember_home_pos(self):
         self._home_pos = self.pos()
@@ -599,7 +682,9 @@ class MainDialog(QDialog):
         super(MainDialog, self).keyPressEvent(event)
 
     def minimumSizeHint(self):
-        return QSize(300, 260)
+        if getattr(self, "_page_key", "home") == "home":
+            return QSize(getattr(self, "_home_min_w", 640), getattr(self, "_home_min_h", 400))
+        return QSize(320, 240)
 
     def _apply_size(self, key):
         store = _settings()
@@ -614,17 +699,37 @@ class MainDialog(QDialog):
         store.endGroup()
         width, height = _page_size(key, raw)
         if key == "home":
+            self._lock_home_chrome()
             width = max(width, self._home_min_w)
             self.setMinimumWidth(self._home_min_w)
+            self.setMinimumHeight(self._home_min_h)
+            self.setMaximumHeight(self._home_min_h)
+            height = self._home_min_h
         else:
+            self.setMaximumHeight(16777215)
             self.setMinimumWidth(320)
+            self.setMinimumHeight(240)
         self.resize(width, height)
+
+    def _home_row_frame(self):
+        frame = QFrame()
+        frame.setObjectName("homeRow")
+        frame.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        frame.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        lay = QHBoxLayout(frame)
+        lay.setContentsMargins(10, 8, 10, 8)
+        lay.setSpacing(_HUB_GAP)
+        return frame, lay
 
     def _build_home(self):
         page = QWidget()
         layout = QVBoxLayout(page)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(4)
+        layout.setSpacing(8)
+        top, top_lay = self._home_row_frame()
+        top_lay.setContentsMargins(8, 2, 8, 2)
+        top_lay.addWidget(self.toolbar)
+        layout.addWidget(top)
         cards = (
             ("export", "导出 KMZ", "按组写出，可另存 KML", "hub_export"),
             ("manual", "手动样式", "配对后再替换样式", "hub_manual"),
@@ -632,33 +737,61 @@ class MainDialog(QDialog):
             ("coords", "坐标对比", "仅一侧，或同名移动", "hub_coords"),
             ("names", "图层对比", "数量与 Name、字段或点线面", "hub_names"),
             ("refmap", "KMZ 字段匹配", "参考字段与气球", "hub_refmap"),
+            ("kedit", "KMZ 修改", "改名称、顺序、摘要和显示字段", "hub_kedit"),
         )
+        buttons = []
         for key, title, desc, hub_mark in cards:
             button = _HubButton(title, desc, hub_mark)
             if key == "refmap":
                 button.clicked.connect(self._open_refmap)
             else:
                 button.clicked.connect(lambda page=key: self.open_page(page))
-            layout.addWidget(button, 1)
-        self._apply_home_mins()
+            buttons.append(button)
+        for start, end in ((0, 4), (4, len(buttons))):
+            frame, row = self._home_row_frame()
+            for button in buttons[start:end]:
+                row.addWidget(button, 0, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+            row.addStretch(1)
+            layout.addWidget(frame)
         self._add_page("home", page)
+        self._lock_home_chrome()
 
-    def _apply_home_mins(self):
-        title_font = QFont(self.font())
-        title_font.setPixelSize(13)
-        title_font.setBold(True)
-        desc_font = QFont(self.font())
-        desc_font.setPixelSize(10)
-        right, total = home_column_mins(title_font, desc_font)
-        self._home_right_min = right
-        self._home_min_w = max(180, total)
-        for button in self.findChildren(QFrame):
-            if button.objectName() == "hubBtn":
-                button.setMinimumWidth(right)
-        if self._page_key == "home":
+    def _lock_home_chrome(self):
+        page = self._pages.get("home")
+        grid_w, _grid_h = _home_grid_size()
+        margins = self.layout().contentsMargins() if self.layout() is not None else None
+        extra_w = (margins.left() + margins.right()) if margins is not None else 16
+        extra_h = (margins.top() + margins.bottom()) if margins is not None else 14
+        height = page.sizeHint().height() if page is not None else 0
+        if height < 280 or height > 560:
+            height = 0
+            if page is not None and page.layout() is not None:
+                lay = page.layout()
+                box = lay.contentsMargins()
+                count = lay.count()
+                height = box.top() + box.bottom() + lay.spacing() * max(0, count - 1)
+                for index in range(count):
+                    widget = lay.itemAt(index).widget()
+                    hint_h = widget.sizeHint().height() if widget is not None else 0
+                    if index == 0:
+                        hint_h = min(max(hint_h, 32), 56)
+                    else:
+                        hint_h = min(max(hint_h, _HUB_CELL + 16), _HUB_CELL + 32)
+                    height += hint_h
+        if height < 280 or height > 560:
+            height = 400
+        self._home_right_min = grid_w
+        self._home_min_w = grid_w + 20 + extra_w
+        self._home_min_h = height + extra_h
+        if self._page_key != "home":
+            return
+        self.setMinimumWidth(self._home_min_w)
+        self.setMinimumHeight(self._home_min_h)
+        self.setMaximumHeight(self._home_min_h)
+        if self.isVisible() or self._shown:
             width = max(self.width(), self._home_min_w)
-            if width != self.width():
-                self.resize(width, self.height())
+            if width != self.width() or self.height() != self._home_min_h:
+                self.resize(width, self._home_min_h)
 
     def _build_export_page(self):
         from .origin_pages import build_export_page
@@ -695,9 +828,12 @@ class MainDialog(QDialog):
         )
         if not path:
             return
+        already = "refmap" in self._pages
         self._set_refmap(path)
-        if getattr(self, "_refmap_path", "") == path:
-            self.open_page("refmap")
+        if getattr(self, "_refmap_path", "") != path:
+            return
+        self.open_page("refmap")
+        if already:
             panel = getattr(self, "_refmap_panel", None)
             if panel is not None:
                 panel._set_reference(path, restore=True)
@@ -717,13 +853,22 @@ class MainDialog(QDialog):
             label.setText(path)
             label.setToolTip(path)
 
+    def _build_kedit_page(self):
+        from .kmz_edit import build_kedit_page
+        self._add_page("kedit", build_kedit_page(self))
+
     def _build_coords_page(self):
         from .origin_pages import build_coords_page
         self._add_page("coords", build_coords_page(self))
 
     def _add_page(self, key, page):
-        page.setMinimumSize(0, 0)
-        page.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
+        if key == "home":
+            page.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        else:
+            page.setMinimumSize(0, 0)
+            page.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
+        if self.property("i18nStamped"):
+            stamp_tree(page)
         self._pages[key] = page
         self.stack.addWidget(page)
 
@@ -833,17 +978,8 @@ class MainDialog(QDialog):
         load_bundle(self)
 
     def _show_settings_menu(self):
-        menu = QMenu(self)
-        reset = menu.addAction(tr("恢复默认窗口"))
-        reset.triggered.connect(self._restore_default_sizes)
-        wipe = menu.addAction(tr("恢复全部配置"))
-        wipe.triggered.connect(self._reset_all_settings)
-        anchor = self.toolbar.widgetForAction(self.act_settings)
-        if anchor is not None:
-            run_menu(menu, anchor.mapToGlobal(anchor.rect().bottomLeft()))
-        else:
-            from qgis.PyQt.QtGui import QCursor
-            run_menu(menu, QCursor.pos())
+        from .settings_dialog import show_settings
+        show_settings(self)
 
     def _restore_default_sizes(self):
         from .origin_pages import restore_default_window_sizes
@@ -889,12 +1025,10 @@ class MainDialog(QDialog):
         if getattr(self, "_coord_mode", None):
             _set_coord_mode(self, self._coord_mode)
         _refresh_tolerance_label(self)
-        for widget in self.findChildren(QWidget):
-            if widget.objectName() == "hubBtn":
-                desc = widget.property("hubDesc")
-                if desc:
-                    widget.setToolTip(tr(str(desc)))
-        self._apply_home_mins()
+        for widget in self.findChildren(QFrame):
+            if widget.objectName() == "hubBtn" and hasattr(widget, "refresh_caption"):
+                widget.refresh_caption()
+        self._lock_home_chrome()
 
     def _load_settings(self):
         return

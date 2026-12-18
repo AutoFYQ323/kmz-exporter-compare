@@ -14,7 +14,7 @@ import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-SKIP = {"__pycache__", "tests", "catalog_data.py", "catalog_gap.py", "catalog.py", "check_i18n.py"}
+SKIP = {"__pycache__", "tests", "catalog_data.py", "catalog_gap.py", "catalog_round.py", "catalog.py", "check_i18n.py"}
 UI_FILES = {
     "origin_export.py",
     "origin_pages.py",
@@ -24,6 +24,9 @@ UI_FILES = {
     "help_dialog.py",
     "plugin.py",
     "button_marks.py",
+    "settings_dialog.py",
+    "fid_dialog.py",
+    "kmz_edit.py",
 }
 _HAN = re.compile(r"[\u4e00-\u9fff]")
 _BRACE = re.compile(r"\{[^{}]*\}")
@@ -48,15 +51,18 @@ def _catalogs():
     es.update(gap.ES)
     fr.update(gap.FR)
     ar.update(gap.AR)
+    it, de, ja, ko = dict(extra.IT), dict(extra.DE), dict(extra.JA), dict(extra.KO)
+    rnd = _load("catalog_round.py")
+    rnd.apply(en, es, fr, ar, it, de, ja, ko)
     return (
         ("en", en),
         ("es", es),
         ("fr", fr),
         ("ar", ar),
-        ("it", dict(extra.IT)),
-        ("de", dict(extra.DE)),
-        ("ja", dict(extra.JA)),
-        ("ko", dict(extra.KO)),
+        ("it", it),
+        ("de", de),
+        ("ja", ja),
+        ("ko", ko),
     )
 
 

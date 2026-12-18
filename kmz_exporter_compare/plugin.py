@@ -5,7 +5,6 @@ import os
 from qgis.PyQt.QtGui import QIcon
 from qgis.PyQt.QtWidgets import QAction
 
-from .dialog import MainDialog
 from .i18n import language_changed, tr
 from .icons import tool_icon
 
@@ -62,6 +61,10 @@ class Plugin(object):
 
     def run(self):
         if self.dialog is None:
+            # Import the window only when it is opened, so QGIS startup does not
+            # build every job page on the interface thread.
+            from .dialog import MainDialog
+
             # parent=None so the window stays on the taskbar when QGIS is minimized
             self.dialog = MainDialog(None)
         self.dialog.open_page("home")

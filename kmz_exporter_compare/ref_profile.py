@@ -220,9 +220,10 @@ def fields_from_placemark(pm, schemas):
     return _description_fields(pm)
 
 
-def _style_flags(root, folder, pm):
+def _style_flags(root, folder, pm, all_styles=None):
     _need_qgis()
-    all_styles = _get_all_styles_by_id(root) if root is not None else {}
+    if all_styles is None:
+        all_styles = _get_all_styles_by_id(root) if root is not None else {}
     info = _shared_style_from_placemark(pm, all_styles) if pm is not None else {
         "normal_style": None, "highlight_style": None, "stylemap": None,
         "is_stylemap": False, "debug": "",
@@ -434,7 +435,7 @@ def load_reference(path):
                         break
                 descriptions = [_kml_placemark_description_inner_xml(pm) or "" for pm in with_geom[:50]]
                 has_summary, desc_template = reference_summary_state(descriptions, balloon)
-                flags, _normal, _stylemap = _style_flags(root, folder, template)
+                flags, _normal, _stylemap = _style_flags(root, folder, template, all_styles)
                 layers.append({
                     "path": path_here,
                     "name": name,

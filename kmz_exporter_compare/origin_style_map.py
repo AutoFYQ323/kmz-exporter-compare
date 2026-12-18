@@ -36,9 +36,7 @@ from .engine import (
 SETTINGS_KEY = "KMZExporterCompare"
 
 
-class NoWheelComboBox(QComboBox):
-    def wheelEvent(self, event):
-        event.ignore()
+from .wheelbox import NoWheelComboBox
 
 
 class _OneLineCheck(QCheckBox):
@@ -865,10 +863,13 @@ class KmzStyleMapDialog(QDialog):
             run_dialog(mb)
 
     def _on_accept(self):
+        from .prefs import pref
+
         unmatched = self.unmatched_names()
+        ask = pref("manual.confirm_unmatched", True)
         if self.chkRefStructure.isChecked():
             empty_b = self.empty_ref_names()
-            if unmatched or empty_b:
+            if (unmatched or empty_b) and ask:
                 lines = [
                     tr("已开启「按参考的结构与名称输出」。"),
                     tr("输出目录与图层名与参考一致；数据只来自源图层，参考原要素不会保留。"),
@@ -888,7 +889,7 @@ class KmzStyleMapDialog(QDialog):
                 run_dialog(mb)
                 if mb.clickedButton() != btn_yes:
                     return
-        elif unmatched:
+        elif unmatched and ask:
             mb = QMessageBox(self)
             mb.setWindowTitle(tr("未匹配图层"))
             mb.setIcon(QMessageBox.Icon.Question)

@@ -8,7 +8,7 @@ import xml.etree.ElementTree as ET  # nosec B405
 import zipfile
 from contextlib import suppress
 
-from qgis.PyQt.QtCore import QEvent, QObject, QRect, Qt, QTimer
+from qgis.PyQt.QtCore import QEvent, QObject, QRect, QSize, Qt, QTimer
 from qgis.PyQt.QtGui import QColor, QFont, QPainter, QPalette
 from qgis.PyQt.QtWidgets import (
     QApplication,
@@ -22,11 +22,15 @@ from qgis.PyQt.QtWidgets import (
     QMenu,
     QMessageBox,
     QProgressDialog,
+    QPushButton,
+    QSizePolicy,
+    QSplitter,
     QStyle,
     QStyleOptionButton,
     QStyleOptionViewItem,
     QTableWidget,
     QTableWidgetItem,
+    QToolButton,
     QTreeWidget,
     QTreeWidgetItem,
     QVBoxLayout,
@@ -38,6 +42,7 @@ from .button_marks import fit_button_label, styled_button
 from .engine import (
     _export_vector_tree,
     _get_all_styles_by_id,
+    _kmz_feature_count,
     _kmz_get_kml_root,
     _kmz_layer_classified,
     _kmz_path_key,
@@ -52,8 +57,11 @@ from .engine import (
     _serialize_kml,
     export_project_kmz,
 )
+from .fid_choice import fid_field_name, ref_display_path
+from .fid_dialog import edit_fid
 from .i18n import language_changed, tr
-from .qgis_export import export_rows
+from .prefs import load_fid, pref, save_fid
+from .qgis_export import bucket_counts, export_rows
 from .ref_profile import (
     auto_match_fields,
     auto_match_layers,
@@ -61,6 +69,7 @@ from .ref_profile import (
     load_reference,
 )
 from .schemes import SchemeBar
+from .wheelbox import NoWheelComboBox
 
 _BAD = QColor(198, 40, 40)
 _GOOD = QColor(27, 94, 32)
@@ -70,6 +79,8 @@ _SELECT_STYLE = (
     "QTreeWidget::item:selected { background: #cfe3f7; color: #17324d; }"
     "QTreeWidget::item:selected:active { background: #cfe3f7; color: #17324d; }"
     "QTreeWidget::item:selected:!active { background: #e4eef8; color: #17324d; }"
+    "QTreeWidget::branch:selected, QTreeWidget::branch:selected:active { background: #cfe3f7; }"
+    "QTreeWidget::branch:selected:!active { background: #e4eef8; }"
     "QTreeWidget::item:hover { background: #f1f6fb; }"
 )
 _TREE_CHECK = getattr(QStyle.PrimitiveElement, "PE_IndicatorItemViewItemCheck", None) or QStyle.PrimitiveElement.PE_IndicatorViewItemCheck
@@ -135,14 +146,27 @@ class _EqualHeights(QObject):
         return False
 
     def apply(self):
-        tallest = 0
-        for button in self._buttons:
-            fit_button_label(button)
-            tallest = max(tallest, button.minimumHeight(), button.sizeHint().height())
-        if all(button.minimumHeight() == tallest and button.maximumHeight() == tallest for button in self._buttons):
+        if getattr(self, "_applying", False):
             return
-        for button in self._buttons:
-            button.setFixedHeight(tallest)
+        self._applying = True
+        try:
+            tallest = 0
+            for button in self._buttons:
+                fit_button_label(button)
+                tallest = max(tallest, button.minimumHeight(), button.sizeHint().height())
+            if tallest < 28:
+                tallest = 28
+            if tallest > 72:
+                tallest = 72
+            if all(
+                button.minimumHeight() == tallest and button.maximumHeight() == tallest
+                for button in self._buttons
+            ):
+                return
+            for button in self._buttons:
+                button.setFixedHeight(tallest)
+        finally:
+            self._applying = False
 
 
 def _geom_label(layer):
@@ -345,13 +369,13 @@ def _rewrite_placemark(pm, unit, default_summary):
     for spec in specs:
         source = (spec.get("source") or "").strip()
         export = (spec.get("export") or spec.get("display") or spec.get("ref") or source).strip()
-        if not export or not source:
+        if not export:
             continue
         key = export.casefold()
         if key in seen:
             continue
         seen.add(key)
-        value = values.get(source, "")
+        value = values.get(source, "") if source else ""
         pairs.append((export, value, spec))
         for alias in {source, spec.get("ref"), spec.get("display"), export}:
             if alias:
@@ -609,12 +633,22 @@ class KmzRefMatchPage(QWidget):
         self._dirty = set()
         self._block = False
         self._batch = 0
+        self._status_stale = False
+        self._status_busy = False
         self._fields_stale = False
         self._current_unit = None
         self._field_mode = "plain"
         # The user's own choices, kept while the reference decides both switches.
         self._style_wanted = True
         self._summary_wanted = True
+        self._tree_ratio = 0.6
+        self._field_ratios = None
+        self._sizing = False
+        self._columns_ready = False
+        self._tree_view_w = 0
+        self._field_view_w = 0
+        self._unmatched_item = None
+        self.fid = load_fid("refmap")
         self._build()
         self._fill_tree()
         language_changed().connect(self._on_language)
@@ -660,8 +694,40 @@ class KmzRefMatchPage(QWidget):
         self.chk_summary.stateChanged.connect(self._on_summary_changed)
         self._sync_summary_enabled()
         for chk in (self.chk_fuzzy, self.chk_style, self.chk_summary, self.chk_empty):
-            opt.addWidget(chk)
-            opt.addStretch(1)
+            chk.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            opt.addWidget(chk, 1)
+        fid_wrap = QWidget()
+        fid_wrap.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        fid_row = QHBoxLayout(fid_wrap)
+        fid_row.setContentsMargins(0, 0, 0, 0)
+        fid_row.setSpacing(4)
+        self.btn_fid = QPushButton("FID")
+        self.btn_fid.setFixedWidth(52)
+        self.btn_fid.setFixedHeight(28)
+        self.btn_fid.setToolTip("只列出已有 FID 字段的图层。勾选后写出该字段；不勾选则不写出。关掉再打开，勾选回到 0。")
+        self.btn_fid.setProperty("tip", "只列出已有 FID 字段的图层。勾选后写出该字段；不勾选则不写出。关掉再打开，勾选回到 0。")
+        self.btn_fid.setStyleSheet(
+            "QPushButton { background: #f4fbfe; color: #023e8a; border: 1px solid #0277bd;"
+            " border-radius: 6px; padding: 2px 6px; min-width: 0px; font-weight: bold; }"
+            "QPushButton:hover { background: #d7f4fb; }"
+        )
+        self.btn_fid.clicked.connect(self._edit_fid)
+        from .icons import tool_icon
+        self.btn_fid_settings = QToolButton()
+        self.btn_fid_settings.setAutoRaise(True)
+        self.btn_fid_settings.setIcon(tool_icon("mActionOptions.svg", "设", "#01579b"))
+        self.btn_fid_settings.setIconSize(QSize(18, 18))
+        self.btn_fid_settings.setFixedSize(28, 28)
+        self.btn_fid_settings.setToolTip("设置")
+        self.btn_fid_settings.setProperty("tip", "设置")
+        self.btn_fid_settings.setStyleSheet(
+            "QToolButton { background: #e0f7fa; border: 1px solid #0277bd; border-radius: 6px; }"
+            "QToolButton:hover { background: #b3e5fc; }"
+        )
+        self.btn_fid_settings.clicked.connect(self._open_refmap_settings)
+        fid_row.addWidget(self.btn_fid)
+        fid_row.addWidget(self.btn_fid_settings)
+        opt.addWidget(fid_wrap, 0)
         right_lay.addLayout(opt)
         btns = QHBoxLayout()
         self.btn_ref = styled_button("更换参考")
@@ -681,8 +747,6 @@ class KmzRefMatchPage(QWidget):
         top.addWidget(right_box, 3)
         root.addLayout(top)
 
-        bottom = QHBoxLayout()
-        bottom.setSpacing(8)
         self.left_box = QGroupBox(tr("匹配"))
         left = QVBoxLayout(self.left_box)
         left.setContentsMargins(6, 6, 6, 6)
@@ -694,6 +758,9 @@ class KmzRefMatchPage(QWidget):
         self.tree.setStyleSheet(_SELECT_STYLE)
         self.tree.itemSelectionChanged.connect(self._on_selection_changed)
         self.tree.itemChanged.connect(self._on_item_changed)
+        header = self.tree.header()
+        header.setStretchLastSection(False)
+        header.sectionResized.connect(self._on_tree_resized)
         left.addWidget(self.tree, 1)
         self.left_box.setMinimumHeight(160)
 
@@ -709,6 +776,7 @@ class KmzRefMatchPage(QWidget):
         self.field_table.verticalHeader().setVisible(False)
         self.field_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         right.addWidget(self.field_table, 1)
+        self.field_table.horizontalHeader().sectionResized.connect(self._on_field_resized)
         fbtns = QHBoxLayout()
         self.btn_fauto = styled_button("字段自动匹配")
         self.btn_fadd = styled_button("加入 QGIS 字段")
@@ -720,9 +788,13 @@ class KmzRefMatchPage(QWidget):
         right.addLayout(fbtns)
         self.right_box.setMinimumHeight(160)
 
-        bottom.addWidget(self.left_box, 3)
-        bottom.addWidget(self.right_box, 2)
-        root.addLayout(bottom, 1)
+        self.split = QSplitter(Qt.Orientation.Horizontal)
+        self.split.setChildrenCollapsible(False)
+        self.split.addWidget(self.left_box)
+        self.split.addWidget(self.right_box)
+        self.split.setStretchFactor(0, 3)
+        self.split.setStretchFactor(1, 2)
+        root.addWidget(self.split, 1)
         self.status = QLabel("")
         self.status.setWordWrap(True)
         root.addWidget(self.status)
@@ -737,6 +809,9 @@ class KmzRefMatchPage(QWidget):
         self.btn_layer_auto.setText(tr("图层自动匹配"))
         self.btn_ok.setText(tr("导出KMZ"))
         self.btn_qgis.setText(tr("导出QGIS"))
+        self.btn_fid.setText("FID")
+        if getattr(self, "btn_fid_settings", None) is not None:
+            self.btn_fid_settings.setToolTip(tr("设置"))
         self.btn_fauto.setText(tr("字段自动匹配"))
         self.btn_fadd.setText(tr("加入 QGIS 字段"))
         self.chk_fuzzy.setText(tr("模糊匹配"))
@@ -805,34 +880,136 @@ class KmzRefMatchPage(QWidget):
     def _refresh_ref_label(self):
         pass
 
-    def _layout_columns(self):
-        try:
-            w = self.tree.viewport().width()
-        except Exception:
+    def showEvent(self, event):
+        super(KmzRefMatchPage, self).showEvent(event)
+        self._apply_default_columns()
+
+    def _on_tree_resized(self, *_args):
+        if self._sizing:
             return
-        if w > 80:
-            self.tree.setColumnWidth(0, int(w * 0.6))
-            self.tree.setColumnWidth(1, max(80, int(w * 0.4)))
-        try:
-            fw = self.field_table.viewport().width()
-        except Exception:
+        total = self.tree.columnWidth(0) + self.tree.columnWidth(1)
+        if total > 40:
+            self._tree_ratio = self.tree.columnWidth(0) / float(total)
+
+    def _on_field_resized(self, *_args):
+        if self._sizing:
             return
-        if fw > 80:
-            if getattr(self, "_field_mode", "plain") == "match":
-                w0 = int(fw * 0.3)
-                w1 = int(fw * 0.3)
-                w2 = max(80, fw - w0 - w1 - 24)
-            else:
-                w0 = int(fw * 0.2)
-                w1 = int(fw * 0.4)
-                w2 = max(80, fw - w0 - w1 - 24)
-            self.field_table.setColumnWidth(0, w0)
-            self.field_table.setColumnWidth(1, w1)
-            self.field_table.setColumnWidth(2, w2)
+        widths = [self.field_table.columnWidth(index) for index in range(3)]
+        total = sum(widths)
+        if total > 40:
+            self._field_ratios = [width / float(total) for width in widths]
+
+    def _apply_default_columns(self):
+        """First show only. Later drags stay as the user left them."""
+        if self._columns_ready or self._sizing:
+            return
+        self._sizing = True
+        try:
+            applied = False
+            try:
+                width = self.tree.viewport().width()
+            except Exception:
+                width = 0
+            if width > 80:
+                left = int(width * 0.6)
+                self.tree.setColumnWidth(0, left)
+                self.tree.setColumnWidth(1, max(1, width - left))
+                self._tree_view_w = width
+                self._tree_ratio = 0.6
+                applied = True
+            try:
+                field_width = self.field_table.viewport().width()
+            except Exception:
+                field_width = 0
+            if field_width > 80:
+                ratios = (0.3, 0.3, 0.4) if self._field_mode == "match" else (0.2, 0.4, 0.4)
+                widths = [int(field_width * part) for part in ratios]
+                widths[2] = field_width - widths[0] - widths[1]
+                for index, column in enumerate(widths):
+                    self.field_table.setColumnWidth(index, max(1, column))
+                self._field_view_w = field_width
+                self._field_ratios = list(ratios)
+                applied = True
+            if applied:
+                self._columns_ready = True
+        finally:
+            self._sizing = False
+
+    def _scale_columns(self):
+        """Window resize keeps the user's current proportions. Small popup changes are ignored."""
+        if not self._columns_ready or self._sizing:
+            return
+        self._sizing = True
+        try:
+            try:
+                width = self.tree.viewport().width()
+            except Exception:
+                width = 0
+            previous = self._tree_view_w
+            if width > 80 and previous > 80 and abs(width - previous) >= 8:
+                scale = width / float(previous)
+                self.tree.setColumnWidth(0, max(1, int(self.tree.columnWidth(0) * scale)))
+                self.tree.setColumnWidth(1, max(1, int(self.tree.columnWidth(1) * scale)))
+                self._tree_view_w = width
+                total = self.tree.columnWidth(0) + self.tree.columnWidth(1)
+                if total:
+                    self._tree_ratio = self.tree.columnWidth(0) / float(total)
+            try:
+                field_width = self.field_table.viewport().width()
+            except Exception:
+                field_width = 0
+            previous_field = self._field_view_w
+            if field_width > 80 and previous_field > 80 and abs(field_width - previous_field) >= 8:
+                scale = field_width / float(previous_field)
+                count = self.field_table.columnCount()
+                for index in range(count):
+                    self.field_table.setColumnWidth(index, max(1, int(self.field_table.columnWidth(index) * scale)))
+                self._field_view_w = field_width
+                total = sum(self.field_table.columnWidth(index) for index in range(count))
+                if total:
+                    self._field_ratios = [self.field_table.columnWidth(index) / float(total) for index in range(count)]
+        finally:
+            self._sizing = False
+
+    def _open_refmap_settings(self):
+        from .settings_dialog import show_settings
+
+        show_settings(self.host, "refmap")
+
+    def _edit_fid(self):
+        layers = []
+        seen = set()
+        for unit in self._units.values():
+            layer_id = unit.get("layer_id") or ""
+            if not layer_id or layer_id in seen or unit.get("bucket"):
+                continue
+            layer = unit.get("layer")
+            names = []
+            if layer is not None:
+                try:
+                    names = [field.name() for field in layer.fields()]
+                except Exception:
+                    names = []
+            if not fid_field_name(names):
+                continue
+            seen.add(layer_id)
+            layers.append((layer_id, unit.get("legend") or layer_id, int(unit.get("count") or 0)))
+        self.fid.prune([layer_id for layer_id, _name, _count in layers])
+        edit_fid(self, self.fid, layers)
+        save_fid("refmap", self.fid)
+
+    def _row_title(self, unit):
+        name = unit.get("bucket") or unit.get("legend") or ""
+        if name == "其他":
+            name = tr("其他")
+        return "{0}  {1}".format(int(unit.get("count") or 0), name)
 
     def resizeEvent(self, event):
         super(KmzRefMatchPage, self).resizeEvent(event)
-        self._layout_columns()
+        if not self._columns_ready:
+            self._apply_default_columns()
+        else:
+            self._scale_columns()
 
     # ---------- reference ----------
 
@@ -885,15 +1062,16 @@ class KmzRefMatchPage(QWidget):
             self._reload_combo(unit)
             self._ref_changed(unit)
 
-    def _ref_options(self, unit):
-        """Reference layers this row may pick.
+    def _match_rules(self):
+        """Hide matched KMZ names from other lists. Repeat matching needs that hide switch off."""
+        from .prefs import pref
 
-        Lines are offered to line layers, points to point layers and so on;
-        mixed or unknown types go with anything. A layer matched on another row
-        is left out, except for the row's own match. Rows split from one QGIS
-        layer share that layer's match.
-        """
-        own = unit.get("ref_layer")
+        hide = bool(pref("refmap.hide_matched", True))
+        multi = bool(pref("refmap.allow_multi", False)) and not hide
+        return hide, multi
+
+    def _taken_ids(self, unit):
+        """KMZ layers already chosen on a different QGIS layer."""
         taken = set()
         for other in self._units.values():
             if other is unit or other.get("layer_id") == unit.get("layer_id"):
@@ -901,10 +1079,28 @@ class KmzRefMatchPage(QWidget):
             ref = other.get("ref_layer")
             if ref is not None:
                 taken.add(id(ref))
+        return taken
+
+    def _ref_options(self, unit):
+        """Reference layers this row may pick.
+
+        Lines are offered to line layers, points to point layers and so on;
+        mixed or unknown types go with anything. With 隐藏已匹配图层 on, a layer
+        matched on another row is left out, except for this row's own match.
+        Rows split from one QGIS layer share that layer's match.
+        """
+        hide, _multi = self._match_rules()
+        own = unit.get("ref_layer")
+        taken = self._taken_ids(unit)
         geom = unit.get("geom")
         out = []
         for index, ref in enumerate(self.ref_layers):
-            if ref is own or (id(ref) not in taken and _geom_compatible(geom, ref.get("geom"))):
+            if ref is own:
+                out.append(index)
+                continue
+            if hide and id(ref) in taken:
+                continue
+            if _geom_compatible(geom, ref.get("geom")):
                 out.append(index)
         return out
 
@@ -914,6 +1110,8 @@ class KmzRefMatchPage(QWidget):
         if combo is None:
             return
         current = unit.get("ref_layer")
+        _hide, multi = self._match_rules()
+        taken = self._taken_ids(unit)
         was = self._block
         self._block = True
         try:
@@ -923,11 +1121,21 @@ class KmzRefMatchPage(QWidget):
             chosen = 0
             for index in self._ref_options(unit):
                 ref = self.ref_layers[index]
-                label = " / ".join(ref.get("path") or ()) or ref.get("name") or ""
+                label = ref_display_path(ref.get("path"), ref.get("name") or "")
                 combo.addItem(label, index)
+                row = combo.count() - 1
+                blocked = (not multi) and ref is not current and id(ref) in taken
+                tip = tr("已经匹配，不能再选。") if blocked else label
+                combo.setItemData(row, tip, Qt.ItemDataRole.ToolTipRole)
+                if blocked:
+                    item = combo.model().item(row) if combo.model() is not None else None
+                    if item is not None:
+                        item.setEnabled(False)
                 if ref is current:
                     chosen = combo.count() - 1
             combo.setCurrentIndex(chosen)
+            current_tip = combo.itemData(chosen, Qt.ItemDataRole.ToolTipRole) or combo.currentText()
+            combo.setToolTip(str(current_tip or ""))
         finally:
             combo.blockSignals(False)
             self._block = was
@@ -962,6 +1170,7 @@ class KmzRefMatchPage(QWidget):
             "base_path": list(base_path),
             "geom": _geom_label(layer),
             "fields": list(fields or []),
+            "count": _kmz_feature_count(layer) if not bucket else 0,
             "panel_fields": self._panel_fields(fields),
             "plain_specs": None,
             "name_field": "Name",
@@ -1026,8 +1235,8 @@ class KmzRefMatchPage(QWidget):
 
         add(nodes, self.tree.invisibleRootItem(), ())
         self.tree.expandAll()
+        self._unmatched_item = None
         self._block = False
-        self._layout_columns()
         self._refresh_all()
 
     def _name_label(self, text):
@@ -1036,7 +1245,7 @@ class KmzRefMatchPage(QWidget):
         return label
 
     def _split_combo(self, unit):
-        combo = QComboBox()
+        combo = NoWheelComboBox()
         combo.addItem(tr("（不拆分）"), "")
         combo.addItem(tr("按QGIS分类"), "qgis")
         classified = False
@@ -1138,7 +1347,7 @@ class KmzRefMatchPage(QWidget):
             self._collect_layer_states(child, states)
 
     def _ref_combo(self, unit):
-        combo = QComboBox()
+        combo = NoWheelComboBox()
         unit["combo"] = combo
         combo.currentIndexChanged.connect(lambda _idx, u=unit: self._on_ref_combo(u))
         self._reload_combo(unit)
@@ -1150,7 +1359,7 @@ class KmzRefMatchPage(QWidget):
         lay.setContentsMargins(2, 1, 2, 1)
         lay.setSpacing(4)
         lay.addWidget(self._layer_check(unit, item), 0)
-        label = self._name_label(unit["legend"])
+        label = self._name_label(self._row_title(unit))
         unit["name_label"] = label
         split = self._split_combo(unit)
         unit["split_combo"] = split
@@ -1171,7 +1380,7 @@ class KmzRefMatchPage(QWidget):
         lay.setContentsMargins(2, 1, 2, 1)
         lay.setSpacing(4)
         lay.addWidget(self._bucket_check(unit, item), 0)
-        label = self._name_label(unit["bucket"])
+        label = self._name_label(self._row_title(unit))
         unit["name_label"] = label
         lay.addWidget(label, 1)
         self.tree.setItemWidget(item, 0, box)
@@ -1204,7 +1413,11 @@ class KmzRefMatchPage(QWidget):
             split_data = combo.currentData() or ""
         split = _split_export_value(split_data)
         was_split = bool(unit.get("split"))
-        buckets = _split_buckets(unit.get("layer"), split) if split else []
+        counted = bucket_counts(unit.get("layer"), split) if split else []
+        if split and not pref("refmap.other_bucket", True):
+            counted = [(label, count) for label, count in counted if label != "其他"]
+        buckets = [label for label, _count in counted]
+        counts = {label: count for label, count in counted}
         # remove old bucket rows
         for i in range(layer_item.childCount() - 1, -1, -1):
             child = layer_item.child(i)
@@ -1220,6 +1433,7 @@ class KmzRefMatchPage(QWidget):
         for bucket in buckets:
             legend = unit["legend"] + " / " + bucket
             bunit = self._make_unit(unit["layer_id"], legend, unit["layer"], unit["fields"], unit["base_path"], bucket, split, unit["match_name"])
+            bunit["count"] = counts.get(bucket, 0)
             bunit["split_combo"] = None
             self._attach_bucket_row(layer_item, bunit)
         layer_item.setExpanded(True)
@@ -1441,7 +1655,7 @@ class KmzRefMatchPage(QWidget):
         ref = unit.get("ref_layer")
         if ref is None:
             return tr("未匹配")
-        path = " / ".join(ref.get("path") or ())
+        path = ref_display_path(ref.get("path"), ref.get("name") or "")
         fields = ref.get("fields") or []
         names = [f.get("display") or f.get("name") or "" for f in fields[:6]]
         text = path + "\n" + ", ".join([n for n in names if n])
@@ -1458,9 +1672,86 @@ class KmzRefMatchPage(QWidget):
         self._refresh_fields_panel()
 
     def _refresh_status(self):
+        if self._batch:
+            self._status_stale = True
+            return
+        if self._status_busy:
+            return
+        self._status_busy = True
+        try:
+            self._refresh_status_body()
+        finally:
+            self._status_busy = False
+
+    def _refresh_status_body(self):
         bad = sum(1 for unit in self._units.values() if self._unit_state(unit) != "ok")
         total = len(self._units)
-        self.status.setText(tr("已匹配 {0}/{1} 个图层；红色表示未匹配或字段不完整。").format(total - bad, total))
+        unmatched = self._unmatched_count()
+        features = 0
+        seen = set()
+        for unit in self._units.values():
+            if unit.get("bucket") or unit.get("layer_id") in seen:
+                continue
+            if self._row_exported(unit):
+                seen.add(unit.get("layer_id"))
+                features += int(unit.get("count") or 0)
+        self._refresh_unmatched()
+        self.status.setText(tr("已匹配 {0}/{1} 个图层；未匹配 KMZ {2} 个；勾选要素 {3}。红色表示未匹配或字段不完整。").format(
+            total - bad, total, unmatched, features
+        ))
+
+    def _unmatched_count(self):
+        used = set()
+        for unit in self._units.values():
+            ref = unit.get("ref_layer")
+            if ref is not None:
+                used.add(id(ref))
+        return sum(1 for ref in self.ref_layers if id(ref) not in used)
+
+    def _refresh_unmatched(self):
+        was = self._block
+        self._block = True
+        try:
+            self._fill_unmatched()
+        finally:
+            self._block = was
+
+    def _fill_unmatched(self):
+        root = self.tree.invisibleRootItem()
+        if self._unmatched_item is not None:
+            index = root.indexOfChild(self._unmatched_item)
+            if index >= 0:
+                root.takeChild(index)
+            self._unmatched_item = None
+        if not self.ref_layers:
+            return
+        used = set()
+        for unit in self._units.values():
+            ref = unit.get("ref_layer")
+            if ref is not None:
+                used.add(id(ref))
+        left = [ref for ref in self.ref_layers if id(ref) not in used]
+        header = QTreeWidgetItem(root)
+        header.setText(0, tr("未匹配的 KMZ 图层 ({0})").format(len(left)))
+        header.setData(0, Qt.ItemDataRole.UserRole, ("unmatched", ""))
+        header.setFlags((header.flags() | Qt.ItemFlag.ItemIsEnabled) & ~Qt.ItemFlag.ItemIsUserCheckable & ~Qt.ItemFlag.ItemIsSelectable)
+        font = header.font(0)
+        font.setBold(True)
+        header.setFont(0, font)
+        for ref in left:
+            row = QTreeWidgetItem(header)
+            full = ref_display_path(ref.get("path"), ref.get("name") or "")
+            title = ref.get("name") or ""
+            if not title:
+                path = tuple(ref.get("path") or ())
+                title = path[-1] if path else full
+            kind = ref.get("geom") or ""
+            row.setText(0, "{0}  {1}  {2}".format(int(ref.get("count") or 0), kind, title))
+            row.setToolTip(0, full)
+            row.setFlags((row.flags() | Qt.ItemFlag.ItemIsEnabled) & ~Qt.ItemFlag.ItemIsUserCheckable)
+            row.setData(0, Qt.ItemDataRole.UserRole, ("unmatched", title))
+        header.setExpanded(True)
+        self._unmatched_item = header
 
     def _on_item_changed(self, item, _column):
         if self._block:
@@ -1499,9 +1790,14 @@ class KmzRefMatchPage(QWidget):
 
     def _end_batch(self):
         self._batch -= 1
-        if not self._batch and self._fields_stale:
+        if self._batch:
+            return
+        if self._fields_stale:
             self._fields_stale = False
             self._refresh_fields_panel()
+        if self._status_stale:
+            self._status_stale = False
+            self._refresh_status()
 
     # ---------- right field panel ----------
 
@@ -1573,7 +1869,7 @@ class KmzRefMatchPage(QWidget):
                 item0.setFlags(item0.flags() & ~Qt.ItemFlag.ItemIsEditable)
                 self.field_table.setItem(row, 0, item0)
 
-                source_combo = QComboBox()
+                source_combo = NoWheelComboBox()
                 source_combo.addItem("")
                 for name in unit["fields"]:
                     source_combo.addItem(name)
@@ -1601,7 +1897,6 @@ class KmzRefMatchPage(QWidget):
                 lay.addWidget(export_edit, 1)
                 cell._spec_widgets = (on_box, export_edit)
                 self.field_table.setCellWidget(row, 2, cell)
-        self._layout_columns()
         self.field_table.blockSignals(False)
 
     def _current_specs(self, unit):
@@ -1696,12 +1991,24 @@ class KmzRefMatchPage(QWidget):
                         "export_name": legend,
                         "name_field": "Name",
                         "split": self._export_split(unit),
+                        "buckets": [bucket["bucket"] for bucket in self._bucket_units(unit) if bucket.get("checked", True)] if self._export_split(unit) else None,
+                        "bucket_names": {
+                            bucket["bucket"]: bucket["bucket"]
+                            for bucket in self._bucket_units(unit) if bucket.get("checked", True)
+                        },
                         # Every field is written first. The second pass then keeps, for each
                         # row, the fields that row ticks, under the names typed for it.
                         "fields": [{"source": name, "export": name, "on": True} for name in fields],
                     }
         walk(self.tree.invisibleRootItem())
-        return {"layers": layers, "groups": groups, "checked_groups": checked_groups}
+        return {
+            "layers": layers,
+            "groups": groups,
+            "checked_groups": checked_groups,
+            "other_bucket": bool(pref("refmap.other_bucket", True)),
+            "fid_layers": sorted(self.fid.exported_ids()),
+            "fid_mode": "field",
+        }
 
     def _export_split(self, unit):
         """How a layer is written: split when a category row is exported, otherwise as one layer."""
@@ -1770,17 +2077,25 @@ class KmzRefMatchPage(QWidget):
                 split = self._export_split(unit)
                 if unit.get("checked", True):
                     jobs.append({"name": legend, "folder": list(path), "bucket": None, "mother": legend,
-                                 "fields": list(self._current_specs(unit)), "source": unit["layer"], "split": split})
+                                 "fields": list(self._current_specs(unit)), "source": unit["layer"], "split": split,
+                                 "write_fid": self.fid.exports(unit["layer_id"]),
+                                 "hide_pk": bool(pref("refmap.hide_pk", True)),
+                                 "write_project": bool(pref("refmap.gpkg_qgz", True))})
                 for bucket in self._bucket_units(unit):
                     if bucket.get("checked", True):
                         jobs.append({"name": bucket["bucket"], "folder": list(path) + [legend], "bucket": bucket["bucket"],
                                      "mother": legend, "fields": list(self._current_specs(bucket)),
-                                     "source": unit["layer"], "split": split})
+                                     "source": unit["layer"], "split": split,
+                                     "write_fid": self.fid.exports(unit["layer_id"]),
+                                     "hide_pk": bool(pref("refmap.hide_pk", True)),
+                                     "write_project": bool(pref("refmap.gpkg_qgz", True))})
         walk(self.tree.invisibleRootItem(), [])
         return jobs
 
     def _on_export_qgis(self):
         """导出QGIS: shapefiles in a folder with a .qgz project, or one GeoPackage."""
+        if not self._confirm_unmatched():
+            return
         jobs = self.qgis_jobs()
         if not jobs:
             QMessageBox.information(self, tr("导出QGIS"), tr("没有勾选要导出的图层。"))
@@ -1827,10 +2142,12 @@ class KmzRefMatchPage(QWidget):
             text += "\n" + tr("工程文件：{0}").format(project_path)
         if notes:
             text += "\n" + "\n".join(dict.fromkeys(notes))
-        QMessageBox.information(self, tr("导出QGIS"), text)
+        self._finish_export(tr("导出QGIS"), text, True)
 
     def _start_export(self):
         self._save_options()
+        if not self._confirm_unmatched():
+            return
         selection = self.selection()
         if not selection.get("layers") and not selection.get("checked_groups"):
             QMessageBox.warning(self, tr("导出KMZ"), tr("请至少勾选一个图层或文件夹。"))
@@ -1853,9 +2170,35 @@ class KmzRefMatchPage(QWidget):
             (progress, callback, canceled),
         )
         if ok:
-            QMessageBox.information(self, tr("导出KMZ"), message)
+            self._finish_export(tr("导出KMZ"), message, True)
         else:
             QMessageBox.warning(self, tr("导出KMZ"), message)
+
+    def _confirm_unmatched(self):
+        if not pref("refmap.warn_unmatched", True):
+            return True
+        missing = [
+            unit for unit in self._units.values()
+            if not unit.get("bucket") and self._row_exported(unit) and unit.get("ref_layer") is None
+        ]
+        if not missing:
+            return True
+        answer = QMessageBox.question(
+            self, tr("导出"),
+            tr("有 {0} 个 QGIS 图层未匹配 KMZ，是否继续？").format(len(missing)),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        return answer == QMessageBox.StandardButton.Yes
+
+    def _finish_export(self, title, message, ok):
+        mismatch = "数量不一致" in (message or "")
+        if ok and mismatch and pref("refmap.count_popup", True):
+            QMessageBox.warning(self, title, message)
+        elif ok:
+            QMessageBox.information(self, title, message)
+        else:
+            QMessageBox.warning(self, title, message)
 
     def _progress_callback(self):
         selection = self.selection()
